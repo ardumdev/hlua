@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9</LangVersion>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Hlua</RootNamespace>
+    <AssemblyName>Hlua.Net</AssemblyName>
+    <PackageId>Hlua</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>ardumdev</Authors>
+    <Description>Sandboxed Lua 5.4 worlds and scripts for .NET, with the native hlua library bundled.</Description>
+    <RepositoryUrl>https://github.com/ardumdev/hlua</RepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+  <ItemGroup><InternalsVisibleTo Include="dotnet_hlua" /></ItemGroup>
+  <!-- HluaNativeDir: folder with any of win-x64/hlua.dll, linux-x64/libhlua.so, osx/libhlua.dylib; missing ones are skipped -->
+  <ItemGroup Condition="'$(HluaNativeDir)' != ''">
+    <None Include="$(HluaNativeDir)/win-x64/hlua.dll" Condition="Exists('$(HluaNativeDir)/win-x64/hlua.dll')" Pack="true" PackagePath="runtimes/win-x64/native/" Visible="false" />
+    <None Include="$(HluaNativeDir)/linux-x64/libhlua.so" Condition="Exists('$(HluaNativeDir)/linux-x64/libhlua.so')" Pack="true" PackagePath="runtimes/linux-x64/native/" Visible="false" />
+    <None Include="$(HluaNativeDir)/osx/libhlua.dylib" Condition="Exists('$(HluaNativeDir)/osx/libhlua.dylib')" Pack="true" PackagePath="runtimes/osx/native/" Visible="false" />
+  </ItemGroup>
+</Project>

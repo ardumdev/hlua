@@ -1,0 +1,8 @@
+{
+  "name": "com.hlua",
+  "version": "0.1.0",
+  "displayName": "hlua",
+  "description": "Sandboxed Lua worlds for C# (Mono and IL2CPP).",
+  "unity": "6000.0",
+  "license": "MIT"
+}

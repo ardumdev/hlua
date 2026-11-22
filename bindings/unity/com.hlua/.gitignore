@@ -1,0 +1,5 @@
+# filled by the CMake target unity_package (plugin metas come from Plugins~/)
+Runtime/*.cs
+Runtime/*.cs.meta
+Runtime/Plugins/
+Runtime/Plugins.meta

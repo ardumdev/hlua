@@ -1,0 +1,5 @@
+{
+  "name": "Hlua.Runtime",
+  "rootNamespace": "Hlua",
+  "allowUnsafeCode": true
+}

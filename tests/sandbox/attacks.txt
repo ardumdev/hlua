@@ -1,0 +1,53 @@
+# Shared sandbox suite: <script name>|<expected substring of the outcome>. Blank lines and # lines are ignored.
+# The 4 custom attacks (loop_cross, esc_coroutine, esc_exports_tamper, pcall_continue) are coded in each host.
+
+# loops
+loop_plain|hlua: call step limit exceeded
+loop_pcall|hlua: call step limit exceeded
+loop_xpcall|hlua: call step limit exceeded
+loop_close|hlua: call step limit exceeded
+# custom (in code): loop_cross
+
+# memory
+mem_rep|not enough memory
+mem_table|not enough memory
+mem_concat|not enough memory
+mem_deep|hlua: table nesting too deep
+
+# stack
+stack_recursion|not enough memory
+stack_gsub|stack overflow
+stack_tostring|stack overflow
+stack_index|stack overflow
+cyc_load_a|cyclic load
+rec_a|C stack overflow
+
+# escapes: the dangerous thing must be missing or refused
+esc_io|global 'io'
+esc_os|field 'execute'
+esc_require|global 'require'
+esc_debug|global 'debug'
+esc_binary|binary
+esc_dump|field 'dump'
+esc_dofile|global 'dofile'
+esc_collectgarbage|global 'collectgarbage'
+esc_gc|__gc metamethods are not allowed
+esc_view_write|exports of 'core' are read-only
+esc_globals|returned none
+# custom (in code): esc_coroutine
+# custom (in code): esc_exports_tamper
+
+# safe-API abuse: refused by the host's validation, state stays valid (Healthy checks entities)
+abuse_types|spawn: argument 1 must be a string
+abuse_hugestr|log: argument 1 must be a string of at most 200 chars
+abuse_nan|spawn: argument 2 must be a number in [-1000, 1000]
+abuse_inf|spawn: argument 3 must be a number in [-1000, 1000]
+abuse_args|hlua: too many callback arguments
+abuse_kind|spawn: unknown kind
+abuse_flood|spawn: entity limit reached
+
+# limits that pcall can't swallow, and charged C work
+# custom (in code): pcall_continue
+pattern_blowup|hlua: call step limit exceeded
+table_insert|hlua: call step limit exceeded
+table_move|hlua: call step limit exceeded

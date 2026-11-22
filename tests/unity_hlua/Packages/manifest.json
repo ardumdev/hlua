@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "com.hlua": "file:../../../bindings/unity/com.hlua",
+    "com.unity.test-framework": "1.6.0"
+  },
+  "testables": []
+}

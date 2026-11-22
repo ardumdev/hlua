@@ -1,0 +1,12 @@
+[package]
+name = "hlua"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+description = "Safe Rust wrapper over the hlua sandboxed Lua host interface"
+repository = "https://github.com/ardumdev/hlua"
+license = "MIT"
+publish = false
+
+[build-dependencies]
+cc = "1"

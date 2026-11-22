@@ -1,0 +1,75 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-22.04 (older glibc) so the .so loads on more distros
+          - {os: windows-latest, rid: win-x64, libs: "build/Release/hlua.dll\nbuild/Release/hlua.lib"}
+          - {os: ubuntu-22.04, rid: linux-x64, libs: "build/libhlua.so"}
+          - {os: macos-latest, rid: osx, libs: "build/libhlua.dylib"}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - if: runner.os == 'macOS'
+        run: lipo -archs build/libhlua.dylib | grep -w x86_64 && lipo -archs build/libhlua.dylib | grep -w arm64
+      # natives for the release job (and the Unity package's plugin folder)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: natives-${{ matrix.rid }}
+          path: ${{ matrix.libs }}
+          if-no-files-found: error
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: natives-*
+          path: natives
+      - run: |
+          set -euo pipefail
+          V=${TAG#v}
+          O=$PWD/out
+          mkdir -p "$O"
+          for r in win-x64 linux-x64 osx; do mv natives/natives-$r natives/$r; done
+          # archive = the rid's native file(s) + hlua.h, nothing else
+          pack() { # rid name tar-flags
+            s=$(mktemp -d); cp natives/$1/* hlua/hlua.h src/lua.h src/luaconf.h "$s"
+            (cd "$s" && cmake -E tar $3 "$O/$2" ${4:-} -- *)
+          }
+          pack win-x64 hlua-$V-win-x64.zip cf --format=zip
+          pack linux-x64 hlua-$V-linux-x64.tar.gz czf
+          pack osx hlua-$V-osx.tar.gz czf
+          dotnet pack bindings/dotnet/Hlua -c Release -p:Version=$V -p:HluaNativeDir=$PWD/natives -o "$O"
+          cmake -DNATIVES=$PWD/natives -DVERSION=$V -DOUT="$O" -DREQUIRE_ALL=ON -P tools/unity_tgz.cmake
+          for p in win-x64/native/hlua.dll linux-x64/native/libhlua.so osx/native/libhlua.dylib; do
+            unzip -l "$O/Hlua.$V.nupkg" | grep -q "runtimes/$p"
+          done
+          # the shipped header must compile on its own
+          c=$(mktemp -d); tar xzf "$O/hlua-$V-linux-x64.tar.gz" -C "$c"
+          echo '#include "hlua.h"' | cc -fsyntax-only -x c -I"$c" -
+          rm -rf "$O/stage"
+          gh release create "$TAG" "$O"/* --title "$TAG" --generate-notes

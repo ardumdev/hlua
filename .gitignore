@@ -1,0 +1,22 @@
+plans/
+
+# Build outputs
+build/
+Build/
+bin/
+obj/
+target/
+*.user
+.vs/
+.idea/
+
+# Unity project generated folders (tests/unity_hlua)
+tests/unity_hlua/Library/
+tests/unity_hlua/Temp/
+tests/unity_hlua/Logs/
+tests/unity_hlua/UserSettings/
+tests/unity_hlua/Build/
+
+.claude/settings.local.json
+linux-test/
+doc/.obsidian/
