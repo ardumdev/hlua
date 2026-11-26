@@ -12,7 +12,9 @@
 #endif
 
 /* the stack size documented in doc/hlua.md; Debug frames are bigger, so Debug gets more */
-#ifdef _DEBUG
+#ifdef __SANITIZE_ADDRESS__  /* ASan frames are several times bigger; normal builds prove the documented bound */
+#define STACK_KB 16384
+#elif defined(_DEBUG)
 #define STACK_KB 4096
 #else
 #define STACK_KB 1024

@@ -1,0 +1,238 @@
+# Gameloop timeline: <frame>|<action>|<fields...>. Run at the start of the frame, after hlua_world_tick, in file order.
+# Actions (see SPEC.md "Timeline"):
+#   call|<script>|<export>|<args>|<expect>   args: comma-separated, -?[0-9]+ is an integer, anything else a string
+#   unload|<script>|<expect>      load|<script>|<file under tests/gameloop>|<policy>|<expect>
+#   unregister|<callback>|<expect>   lasterr|<script>|<frame>|<expect>  (last update-phase error of that script and its frame)
+# expect: =<exact canonical results>  ~<substring of the results>  !<substring of the error>[|<alternative>...]
+#         ok (load/unload/unregister succeeded)
+
+# trusted core, NOIMPORT hermit, missing and bad names
+1|call|core|trusted||=true
+2|call|quests|hermitWisdom||=patience
+2|call|hermit|own||=patience
+2|call|hermit|peek||~hlua: script 'hermit' may not use other scripts' exports
+2|call|hermit|peekMissing||~hlua: script 'hermit' may not use other scripts' exports
+# the first random draws, computed outside the hosts (SPEC.md section 9): 7 -> shield, 6 -> shield, (47, 60: goblin), 9 -> no buy
+4|call|inventory|count|shield|=1
+7|call|inventory|count|shield|=2
+10|call|shop|sold||=2
+10|call|player|probeMissing||~hlua: could not load script 'dlc_pack'
+10|call|player|probeBadName||~hlua: no script named '../core'
+
+# memory: hog fills 15 x 64 KB, fails on frame 16 and drops its list; frame 17 grows again (emergency GC frees the garbage, SPEC 10).
+18|call|hog|stats||=16,1
+
+# looper: per-call kill on frame 25, the frame and the next call go on
+25|call|looper|work||=24
+26|lasterr|looper|25|!hlua: call step limit exceeded
+26|call|looper|work||=24
+26|call|looper|ping||=pong
+
+# looper: the frame budget (200000) runs out on the 4th burn (~60000 steps each); a tick refills it
+40|call|looper|burn||=450015000
+40|call|looper|burn||=450015000
+40|call|looper|burn||=450015000
+40|call|looper|burn||!hlua: step budget exhausted
+40|call|looper|ping||!hlua: step budget exhausted
+41|call|looper|ping||=pong
+
+# trustedonly: shop (untrusted) is refused, core (trusted) and the host may read it
+60|call|shop|cheat||!hlua: export 'setCount' of 'inventory' is for trusted scripts only
+60|call|core|audit||=1
+60|call|inventory|count|audited|=1
+60|call|inventory|setCount|bonus,7|=7
+
+# NOEXPORT vault: the host may call it
+61|call|vault|deposit|50|=50
+61|call|vault|deposit|25|=75
+
+# player's state round-trips through the host as a table
+101|call|player|restore||=100,10,5
+
+# sandbox escapes and callback abuse from the intruder
+250|call|intruder|try|io|~global 'io'
+250|call|intruder|try|os_execute|~field 'execute'
+250|call|intruder|try|os_exit|~field 'exit'
+250|call|intruder|try|os_time|~field 'time'
+250|call|intruder|try|debug|~global 'debug'
+250|call|intruder|try|package|~global 'package'
+250|call|intruder|try|require|~global 'require'
+250|call|intruder|try|dofile|~global 'dofile'
+250|call|intruder|try|loadfile|~global 'loadfile'
+250|call|intruder|try|bytecode|~binary
+250|call|intruder|try|dump|~field 'dump'
+250|call|intruder|try|collectgarbage|~global 'collectgarbage'
+250|call|intruder|try|gc|~__gc metamethods are not allowed
+250|call|intruder|try|write_scripts|~scripts is read-only
+250|call|intruder|try|write_view|~exports of 'inventory' are read-only
+250|call|intruder|try|setmeta_view|~cannot change a protected metatable
+250|call|intruder|try|getmeta_view|=ok: false
+250|call|intruder|try|globals|=ok: nil,nil,nil
+250|call|intruder|try|trustedonly|~hlua: export 'setCount' of 'inventory' is for trusted scripts only
+250|call|intruder|try|noexport|~hlua: script 'vault' does not export to other scripts
+250|call|intruder|try|deep_table|~hlua: table nesting too deep
+250|call|intruder|try|log_type|=log: argument 1 must be a string of at most 200 chars
+250|call|intruder|try|log_huge|=log: argument 1 must be a string of at most 200 chars
+250|call|intruder|try|log_args|=log: 1 arguments expected
+250|call|intruder|try|too_many|~hlua: too many callback arguments
+250|call|intruder|try|spawn_kind|=spawn: unknown kind
+250|call|intruder|try|spawn_nan|=spawn: argument 2 must be a number in [-1000, 1000]
+250|call|intruder|try|spawn_inf|=spawn: argument 3 must be a number in [-1000, 1000]
+250|call|intruder|try|random_bad|=random: argument 1 must be an integer in [1, 1000000]
+250|call|intruder|try|save_notable|=saveState: argument 2 must be a table
+250|call|intruder|try|save_nested|=saveState: argument 2 must be a flat table of at most 32 string keys with integer or string values
+250|call|intruder|try|save_big|=saveState: argument 2 must be a flat table of at most 32 string keys with integer or string values
+250|call|intruder|try|load_missing|=ok: nil
+250|call|intruder|try|rawset_view|=ok: 999
+251|call|inventory|count|tamper|=0
+
+# sandbox surface (SPEC 12): under each policy the surveyor reaches exactly what surface.txt allows, nothing else
+260|load|surv_mod|mods/surveyor.lua|mod|ok
+260|load|surv_private|mods/surveyor.lua|private|ok
+260|load|surv_isolated|mods/surveyor.lua|isolated|ok
+260|load|surv_trusted|mods/surveyor.lua|trusted|ok
+260|surface|surv_mod|mod
+260|surface|surv_private|private
+260|surface|surv_isolated|isolated
+260|surface|surv_trusted|trusted
+# removed functions stay out of reach through _ENV and load's env; a binary chunk stays refused; a 2 GiB string is a memory error
+260|call|surv_mod|rewire||=0,0,0
+260|call|surv_mod|binenv||~binary
+260|call|surv_mod|bigrep||!not enough memory
+260|unload|surv_mod|ok
+260|unload|surv_private|ok
+260|unload|surv_isolated|ok
+260|unload|surv_trusted|ok
+
+# memory, stack and nesting bombs (update-phase errors)
+# 351 (gsub recursion): which limit trips first depends on the build: C-call limit or luaL_Buffer growth
+301|lasterr|hog|300|!not enough memory
+351|lasterr|bomber|350|!not enough memory
+352|lasterr|bomber|351|!C stack overflow|not enough memory
+353|lasterr|bomber|352|!C stack overflow
+354|lasterr|bomber|353|!hlua: table nesting too deep
+
+# hot reload of weather: the saved proxy dies, the view follows, the bus drops v1's handler on the next emit
+449|call|quests|probe||=old ok / view v1
+449|call|core|count|day|=2
+# failed loads: the live v1 keeps running, a broken file or a failing chunk leaves no script behind
+449|load|weather|v2/weather.lua|mod|!script 'weather' already loaded
+449|call|core|count|day|=2
+449|load|broken|v2/broken.lua|mod|!broken:2: <name> or '...' expected near 'return'
+# retry under the failed name: it must be free again
+449|load|broken|v2/ok.lua|mod|ok
+449|call|broken|ping||=ok
+449|unload|broken|ok
+449|load|crash|v2/crash.lua|mod|!crash:2: crash while loading
+# host-side: no handle, only the hlua name lookup runs (SPEC section 6)
+449|unload|crash|!not loaded: crash
+449|load|crash|v2/ok.lua|mod|ok
+449|call|crash|ping||=ok
+449|unload|crash|ok
+449|load|nofile|v2/nofile.lua|mod|!no such file
+449|call|weather|version||=1
+449|call|quests|probe||=old ok / view v1
+450|unload|weather|ok
+450|unload|weather|!unknown script
+450|unload|ghost|!not loaded: ghost
+450|call|quests|probe||~hlua: called function's script was unloaded / 
+450|call|quests|probe||~hlua: no script named 'weather'
+451|load|weather|v2/weather.lua|mod|ok
+451|call|quests|probe||~view v2
+451|call|weather|stats||=17,0
+451|call|core|count|day|=3
+501|call|core|count|day|=2
+
+# announce is unregistered: achievements' saved copy fails with the documented text, the global is gone
+600|unregister|announce|ok
+600|unregister|announce|!no callback named 'announce'
+600|call|achievements|announceType||=nil
+
+# weaver: coroutines in an untrusted mod (SPEC 7); each budget kill on its own frame (100000 of the frame's 200000 steps)
+650|call|weaver|spin||!hlua: call step limit exceeded
+651|call|weaver|ping||=pong
+# resume catches the kill in the coroutine and the caller returns at once: the call still fails (SPEC 11)
+651|call|weaver|spinret||!hlua: call step limit exceeded
+652|call|weaver|memco||=false,not enough memory
+652|call|weaver|ping||=pong
+652|call|weaver|pcallyield||=a,true:xb
+652|call|weaver|nest||=false,C stack overflow
+652|call|weaver|closeco||=true,yes,dead
+# odd error objects through the host call: strings (whole) and numbers keep their text, other values become
+# "(error object is a <type> value)" without calling __tostring; Lua itself turns error(nil) into "<no error object>"
+653|call|weaver|raise|table|!(error object is a table value)
+653|call|weaver|raise|nil|!<no error object>
+653|call|weaver|raise|tostring|!(error object is a table value)
+653|call|weaver|raise|number|!42
+653|call|weaver|raise|big|!BIGeeee
+653|call|weaver|ping||=pong
+# the same through another script (v2/spool.lua): the error crosses as a string
+654|load|spool|v2/spool.lua|mod|ok
+# a thread crosses to another script as a proxy that resumes in its owner (SPEC 11)
+654|call|spool|co||=userdata,true,dead
+654|call|spool|thread||=true,true
+654|call|spool|raise|table|=false,string,(error object is a table value)
+654|call|spool|raise|nil|=false,string,<no error object>
+654|call|spool|raise|tostring|=false,string,(error object is a table value)
+654|call|spool|raise|number|=false,string,42
+654|call|spool|raise|big|=false,string,400003
+654|unload|spool|ok
+
+# re-entry (SPEC 2): relay emits 'weather' through core from inside quests' call; quests' own weather handler runs nested
+# (kind nil: no storm) and emit returns its 1 handler
+720|call|quests|relay|weather|=1
+# a callback cannot unload a script on the stack: the caller itself, or core while core.call runs the callback
+720|call|quests|dropme||!script is running
+720|call|quests|dropcore||!script is running
+720|call|core|count|day|=2
+# an idle script can be unloaded from a callback; the host's last handle is then stale
+720|load|tmp|v2/ok.lua|mod|ok
+720|call|quests|drop|tmp|=true
+720|call|quests|drop|tmp|!drop: not loaded: tmp
+720|unload|tmp|!unknown script
+# perk: a callback of quests only (others see nil); unregistering kills the saved copy, a re-register gives a new global
+721|register|quests.perk|ok
+721|call|quests|perk||=quests
+721|call|quests|keptPerk||=quests
+721|call|achievements|perkType||=nil
+722|unregister|quests.perk|ok
+722|unregister|quests.perk|!no callback named 'perk'
+722|call|quests|keptPerk||!hlua: callback 'perk' was unregistered
+722|call|quests|perk||!attempt to call a nil value
+723|register|quests.perk|ok
+723|call|quests|perk||=quests
+723|call|quests|keptPerk||!hlua: callback 'perk' was unregistered
+723|call|achievements|perkType||=nil
+
+# loom (SPEC 13): the host holds a coroutine that waits on the host callback, yields from inside another mod and hands a
+# coroutine to a third mod; the host resumes it on the frames its waits name
+760|load|loom|mods/loom.lua|mod|ok
+760|load|loom_b|mods/loom.lua|mod|ok
+760|load|loom_c|mods/loom.lua|mod|ok
+760|call|loom|nap|1|!attempt to yield from outside a coroutine
+760|hold|loom|quest|loom_b,loom_c|=thread
+761|cotrace|=760:1
+762|cotrace|=760:1;761:2
+762|call|loom|ping||=pong
+762|call|loom_b|ping||=pong
+763|cotrace|=760:1;761:2
+764|cotrace|=760:1;761:2;763:done:start@761,woke@763,true:10:15:dead
+764|unload|loom|ok
+764|unload|loom_b|ok
+764|unload|loom_c|ok
+
+# quests unsubscribes its kill handler: no more kills counted
+800|call|quests|stopKills||=true
+800|call|core|count|killed|=0
+
+# the trusted core is unloaded and reloaded while mods hold its proxies and subscriptions (SPEC 9: the bus starts over)
+900|call|core|stats||=377,362,192,1
+900|call|core|lastError||~griefer handler broke
+900|call|quests|bus|day|=2,2
+900|unload|core|ok
+# the saved proxy is dead; scripts.core asks the resolver, which refuses host names (SPEC 3)
+900|call|quests|bus|day|~hlua: called function's script was unloaded,
+#   (the second result is the scripts.core error, with quests' position: checked below through the resolver log line)
+900|load|core|mods/core.lua|trusted|ok
+900|call|quests|bus|day|=hlua: called function's script was unloaded,0
+900|call|core|count|day|=0

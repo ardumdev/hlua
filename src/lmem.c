@@ -171,6 +171,19 @@ static void *tryagain (lua_State *L, void *block,
 
 
 /*
+** hlua: lauxlib's buffer boxes call the allocator directly; this gives them
+** the same emergency-collection retry (no finalizers run) as luaM_realloc_.
+** Like lua_gc, it refuses while a finalizer runs or the state is closing.
+*/
+void *luaM_retryalloc_ (lua_State *L, void *block, size_t osize,
+                                                  size_t nsize) {
+  if (G(L)->gcstp & (GCSTPGC | GCSTPCLS))
+    return NULL;
+  return tryagain(L, block, osize, nsize);
+}
+
+
+/*
 ** Generic allocation routine.
 */
 void *luaM_realloc_ (lua_State *L, void *block, size_t osize, size_t nsize) {

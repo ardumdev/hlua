@@ -49,7 +49,9 @@ static HScript *hx_find(lua_State *L, const char *name, int resolve) {
   if (!sc && resolve && w->resolver) {
     size_t i, depth = 0;
     unsigned saved = w->ccalls;
+    uint64_t mark = hb_charge_begin(w);
     int st;
+    if (w->freeing) luaL_error(L, HW_FREEING);  /* never call the resolver of a world being freed */
     for (i = 0; i < w->nscripts; i++) depth += w->scripts[i] && w->scripts[i]->loading;
     if (depth >= HX_MAXLOADS) {
       hw_setcause(w, "hlua: load nesting too deep");
@@ -60,13 +62,34 @@ static HScript *hx_find(lua_State *L, const char *name, int resolve) {
       hw_setcause(w, "hlua: call depth exceeded");
       luaL_error(L, "hlua: call depth exceeded");
     }
+    if (lua_getfield(L, LUA_REGISTRYINDEX, "hlua.unresolved") == LUA_TTABLE) {  /* name -> generation it failed in */
+      lua_getfield(L, -1, name);
+      if (lua_isinteger(L, -1) && lua_tointeger(L, -1) == (lua_Integer)w->scriptsgen) luaL_error(L, HW_NOLOAD, name);
+      lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    lua_countsteps(L, HX_RESOLVESTEP);
     w->ccalls = getCcalls(L) + 1;
     hw_seterrc(w, "");  /* a stale error must not pass as the resolver's */
     *w->cause = 0;  /* only a cause set during this call (a nested hlua site) may survive it */
+    w->depth++;  /* the resolver is host code nested in this script: its results anchor above the caller's */
     st = w->resolver(w->resolver_ud, w, name);
+    hb_charge_end(w, mark, NULL);  /* the resolver is host code: its work stays host-paid, also inside a script fire */
+    w->depth--;
     w->ccalls = saved;
     hw_seterrc(w, "");  /* the resolver's text must not reach a script via a callback's default error */
-    if (st != HLUA_OK) luaL_error(L, HW_NOLOAD, name);  /* resolver text stays with the host */
+    if (st != HLUA_OK) {
+      if (lua_getfield(L, LUA_REGISTRYINDEX, "hlua.unresolved") != LUA_TTABLE) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, LUA_REGISTRYINDEX, "hlua.unresolved");
+      }
+      lua_pushinteger(L, (lua_Integer)w->scriptsgen);
+      lua_setfield(L, -2, name);
+      lua_pop(L, 1);
+      luaL_error(L, HW_NOLOAD, name);  /* resolver text stays with the host */
+    }
     sc = hw_byname(w, name);
   }
   if (sc && sc->loading) hx_cycle(L, w, name);
@@ -83,8 +106,21 @@ static int hx_get(lua_State *T) {
     lua_pushnil(T);
     return 1;
   }
-  hb_copy(hx_self(T)->w, L, 2, T);
-  lua_rawget(T, -2);
+  hb_copy(hx_self(T)->w, L, 2, T);  /* stack: ud, _G, exports, key */
+  if (!(hx_self(L)->policy.libs & HLUA_LIB_TRUSTED)) {
+    lua_pushliteral(T, "trustedonly");  /* raw gets: the target's metamethods must not run */
+    if (lua_rawget(T, 2) == LUA_TTABLE) {
+      lua_pushvalue(T, 4);
+      if (lua_rawget(T, -2) != LUA_TNIL && lua_toboolean(T, -1)) {
+        const char *k;
+        lua_pushvalue(T, 4);
+        k = lua_type(T, 4) == LUA_TBOOLEAN ? (lua_toboolean(T, 4) ? "true" : "false") : lua_tostring(T, -1);
+        return luaL_error(T, "hlua: export '%s' of '%s' is for trusted scripts only", k, hx_self(T)->name);
+      }
+    }
+    lua_settop(T, 4);
+  }
+  lua_rawget(T, 3);
   return 1;
 }
 
@@ -106,6 +142,8 @@ static int hx_index(lua_State *L) {
   lua_State *T = ts->L;
   int base, st, st2, kt = lua_type(L, 2);
   uint64_t pending = ts->pending;
+  if (ts->policy.libs & HLUA_NOEXPORT)  /* per read: a cached view may now name a different script */
+    return luaL_error(L, "hlua: script '%s' does not export to other scripts", ts->name);
   if (kt != LUA_TSTRING && kt != LUA_TNUMBER && kt != LUA_TBOOLEAN) {
     lua_pushnil(L);  /* tables/functions would be copied and never match */
     return 1;
@@ -115,6 +153,7 @@ static int hx_index(lua_State *L) {
   base = lua_gettop(T);
   lua_pushcfunction(T, hx_get);
   lua_pushlightuserdata(T, L);
+  ts->pinned++;  /* until T is restored: a finalizer run by the copy into L must not unload ts */
   st = lua_pcall(T, 1, 1, 0);
   me->pending += ts->pending - pending;  /* the caller pays for copying its key */
   ts->pending = pending;
@@ -122,6 +161,7 @@ static int hx_index(lua_State *L) {
   lua_pushlightuserdata(L, T);
   st2 = lua_pcall(L, 1, 1, 0);
   lua_settop(T, base);  /* restore T before any error is raised in L */
+  ts->pinned--;
   if (st2 != LUA_OK) return lua_error(L);
   return 1;
 }
@@ -146,6 +186,8 @@ static int hx_scripts(lua_State *L) {
     lua_rawget(L, -2);
     return 1;
   }
+  if (hx_self(L)->policy.libs & HLUA_NOIMPORT)  /* before hx_find: a denied script never runs the resolver */
+    return luaL_error(L, "hlua: script '%s' may not use other scripts' exports", hx_self(L)->name);
   hx_find(L, name, hx_plainname(name, len));
   if (lua_getfield(L, LUA_REGISTRYINDEX, "hlua.views") != LUA_TTABLE) {
     lua_pop(L, 1);

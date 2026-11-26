@@ -11,7 +11,7 @@ namespace Hlua
         const int MaxOut = 16; // hlua drops results beyond maxout
         static readonly UTF8Encoding Strict = new UTF8Encoding(false, true);
 
-        internal static void Release(LuaWorld w, ref uint rf)
+        internal static void Release(LuaWorld w, ref ulong rf)
         {
             if (rf == 0 || w.Handle == IntPtr.Zero) return; // world already freed the ref
             Native.hlua_release(w.Check(), rf);
@@ -25,17 +25,26 @@ namespace Hlua
         internal static object?[] Call(LuaWorld w, uint script, string export, object?[]? args)
         {
             var ex = Native.Utf8Z(export, nameof(export));
-            return Invoke(w, args, (h, a, n, o, no) => { fixed (byte* ep = ex) return Native.hlua_call(h, script, ep, a, n, o, MaxOut, no); });
+            return Invoke(w, args, (h, a, n, o, no) => { fixed (byte* ep = ex) return Native.hlua_call(h, script, ep, a, n, o, MaxOut, no); }, out _);
         }
 
-        internal static object?[] CallRef(LuaWorld w, uint fn, object?[]? args)
+        internal static object?[] CallRef(LuaWorld w, ulong fn, object?[]? args)
         {
             Live(fn);
-            return Invoke(w, args, (h, a, n, o, no) => Native.hlua_callref(h, fn, a, n, o, MaxOut, no));
+            return Invoke(w, args, (h, a, n, o, no) => Native.hlua_callref(h, fn, a, n, o, MaxOut, no), out _);
         }
 
-        static object?[] Invoke(LuaWorld w, object?[]? args, NativeCall call)
+        internal static LuaResult ResumeRef(LuaWorld w, ulong co, object?[]? args)
         {
+            Live(co);
+            var v = Invoke(w, args, (h, a, n, o, no) => Native.hlua_resume(h, co, a, n, o, MaxOut, no), out var rc);
+            return new LuaResult(rc == 0, v);
+        }
+
+        // rc is 0 or HLUA_YIELD (only hlua_resume returns it) on success.
+        static object?[] Invoke(LuaWorld w, object?[]? args, NativeCall call, out int rcOut)
+        {
+            int rc0 = 0;
             var h = w.Check();
             args ??= Array.Empty<object?>();
             object?[] outv = null!;
@@ -46,16 +55,21 @@ namespace Hlua
                 fixed (HluaValue* op = res)
                 {
                     int rc = call(h, ap, args.Length, op, &nout);
+                    rc0 = rc;
+                    bool ok = rc == 0 || rc == Native.Yield;
                     // Convert everything now: result strings are only valid until the next native call.
-                    if (rc == 0) { outv = new object?[nout]; for (int i = 0; i < nout; i++) outv[i] = FromLua(w, op[i]); }
+                    LuaException? bad = null;
+                    if (ok) try { outv = FromLuaAll(w, op, nout); } catch (LuaException e) { bad = e; }
                     w.RethrowPending();
-                    if (rc != 0) throw w.Error();
+                    if (!ok) throw w.Error();
+                    if (bad != null) throw bad;
                 }
             });
+            rcOut = rc0;
             return outv;
         }
 
-        internal static object? TableGet(LuaWorld w, uint t, object key)
+        internal static object? TableGet(LuaWorld w, ulong t, object key)
         {
             var h = w.Check();
             Live(t);
@@ -66,19 +80,20 @@ namespace Hlua
                 int rc = Native.hlua_table_get(h, t, kp, &o);
                 w.RethrowPending();
                 if (rc != 0) throw w.Error();
-                r = FromLua(w, o);
+                var b = new Budget(); // one value per call; the caps still bound it
+                r = FromLua(w, o, b);
             });
             return r;
         }
 
-        internal static void TableSet(LuaWorld w, uint t, object key, object? val)
+        internal static void TableSet(LuaWorld w, ulong t, object key, object? val)
         {
             var h = w.Check();
             Live(t);
             WithArgs(w, new[] { key, val }, p => { int rc = Native.hlua_table_set(h, t, p, p + 1); w.RethrowPending(); if (rc != 0) throw w.Error(); });
         }
 
-        internal static long TableLen(LuaWorld w, uint t)
+        internal static long TableLen(LuaWorld w, ulong t)
         {
             var h = w.Check();
             ulong n;
@@ -87,7 +102,7 @@ namespace Hlua
         }
 
         // null key = start; returns null at the end.
-        internal static KeyValuePair<object, object?>? TableNext(LuaWorld w, uint t, object? key)
+        internal static KeyValuePair<object, object?>? TableNext(LuaWorld w, ulong t, object? key, Budget b)
         {
             var h = w.Check();
             Live(t);
@@ -98,7 +113,13 @@ namespace Hlua
                 int rc = Native.hlua_table_next(h, t, kp, &val);
                 w.RethrowPending();
                 if (rc < 0) throw w.Error();
-                if (rc > 0) r = new KeyValuePair<object, object?>(FromLua(w, *kp)!, FromLua(w, val));
+                if (rc > 0)
+                {
+                    var kv = stackalloc HluaValue[2];
+                    kv[0] = *kp; kv[1] = val;
+                    var p = FromLuaAll(w, kv, 2, b); // a refused key throws: a null cursor would restart the iteration
+                    r = new KeyValuePair<object, object?>(p[0]!, p[1]);
+                }
             });
             return r;
         }
@@ -115,13 +136,17 @@ namespace Hlua
         // Marshals args (strings into one pinned buffer, collections into temp tables), runs body, then releases the temp tables.
         static void WithArgs(LuaWorld w, object?[] args, Body body)
         {
-            var temps = new List<uint>();
+            var temps = new List<ulong>();
             try { Marshal(w, args, temps, 0, body); }
             finally { foreach (var r in temps) Native.hlua_release(w.Handle, r); }
             GC.KeepAlive(args); // LuaTable/LuaFunction args must not be finalized while their refs are in use
         }
 
-        static void Marshal(LuaWorld w, object?[] args, List<uint> temps, int depth, Body body)
+        // A ref is a registry index of the world that made it; in another world it names an unrelated value.
+        internal static ulong Own(LuaWorld w, LuaWorld owner, ulong rf) =>
+            ReferenceEquals(owner, w) ? rf : throw new LuaException("hlua: value belongs to another world");
+
+        static void Marshal(LuaWorld w, object?[] args, List<ulong> temps, int depth, Body body)
         {
             var vals = new HluaValue[args.Length];
             var enc = new byte[args.Length][];
@@ -138,8 +163,9 @@ namespace Hlua
                     case float or double: vals[i].Type = 3; vals[i].Number = System.Convert.ToDouble(args[i], CultureInfo.InvariantCulture); break;
                     case string s: vals[i].Type = 4; enc[i] = Encoding.UTF8.GetBytes(s); total = checked(total + enc[i].Length); break;
                     case byte[] raw: vals[i].Type = 4; enc[i] = raw; total = checked(total + raw.Length); break;
-                    case LuaTable t: vals[i].Type = 5; vals[i].Ref = Live(t.Ref); break;
-                    case LuaFunction f: vals[i].Type = 6; vals[i].Ref = Live(f.Ref); break;
+                    case LuaTable t: vals[i].Type = 5; vals[i].Ref = Live(Own(w, t.World, t.Ref)); break;
+                    case LuaFunction f: vals[i].Type = 6; vals[i].Ref = Live(Own(w, f.World, f.Ref)); break;
+                    case LuaCoroutine c: vals[i].Type = 7; vals[i].Ref = Live(Own(w, c.World, c.Ref)); break;
                     case IEnumerable e: vals[i].Type = 5; vals[i].Ref = NewTable(w, e, temps, depth + 1); break;
                     default: throw new ArgumentException("hlua: cannot pass " + args[i]!.GetType() + " to Lua");
                 }
@@ -165,7 +191,7 @@ namespace Hlua
         internal static int Results(LuaWorld w, object?[] res, HluaValue* outp, int maxout)
         {
             int n = Math.Min(res.Length, maxout);
-            var temps = new List<uint>();
+            var temps = new List<ulong>();
             try
             {
                 Marshal(w, res, temps, 0, ap =>
@@ -190,7 +216,7 @@ namespace Hlua
         }
 
         // IDictionary / IEnumerable<KeyValuePair<K,V>> -> table of entries; other IEnumerable -> sequence 1..n.
-        static uint NewTable(LuaWorld w, IEnumerable e, List<uint> temps, int depth)
+        static ulong NewTable(LuaWorld w, IEnumerable e, List<ulong> temps, int depth)
         {
             if (depth > MaxDepth) throw new ArgumentException("hlua: collection nested deeper than " + MaxDepth);
             var h = w.Handle;
@@ -238,28 +264,44 @@ namespace Hlua
             finally { foreach (var x in r) if (x is IDisposable d && !ReferenceEquals(x, keep)) d.Dispose(); }
         }
 
-        internal static uint Live(uint rf) => rf != 0 ? rf : throw new ObjectDisposedException("LuaTable/LuaFunction");
+        internal static ulong Live(ulong rf) => rf != 0 ? rf : throw new ObjectDisposedException("LuaTable/LuaFunction/LuaCoroutine");
 
-        internal static object? FromLua(LuaWorld w, HluaValue v)
+        internal static object? FromLua(LuaWorld w, HluaValue v, Budget? b = null)
         {
+            if (v.Type != 4) b?.Add(0); // strings charge their length below
             switch (v.Type)
             {
                 case 1: return v.Boolean != 0;
                 case 2: return v.Integer;
                 case 3: return v.Number;
                 case 4:
+                    b?.Add((long)(ulong)v.Len); // before the copy: aliased strings are free for the script
                     var bytes = v.Len == UIntPtr.Zero ? Array.Empty<byte>() : new ReadOnlySpan<byte>(v.Str, (int)v.Len).ToArray();
                     try { return Strict.GetString(bytes); } catch (DecoderFallbackException) { return bytes; }
                 case 5: return new LuaTable(w, v.Ref);
                 case 6: return new LuaFunction(w, v.Ref);
-                default: return null;
+                case 0: return null;
+                case 7: return new LuaCoroutine(w, v.Ref);
+                default: throw new LuaException("hlua: unsupported value type " + v.Type);
             }
+        }
+
+        // Converts all n values even if one fails, so every received ref gets an owner or is released.
+        internal static object?[] FromLuaAll(LuaWorld w, HluaValue* v, int n, Budget? b = null)
+        {
+            var r = new object?[n];
+            Exception? err = null;
+            for (int i = 0; i < n; i++)
+                try { r[i] = FromLua(w, v[i], b); } catch (Exception e) when (e is LuaException || e is InvalidCastException) { err ??= e; }
+            if (err == null) return r;
+            foreach (var x in r) (x as IDisposable)?.Dispose();
+            throw err;
         }
 
         static string LuaType(object? v) => v switch
         {
             null => "nil", bool => "boolean", long => "integer", double => "number",
-            string or byte[] => "string", LuaTable => "table", _ => "function",
+            string or byte[] => "string", LuaTable => "table", LuaCoroutine => "thread", _ => "function",
         };
 
         // Caps all conversions of one outermost host entry (and every callback it triggers): a script can alias
@@ -270,18 +312,17 @@ namespace Hlua
             long _elems, _bytes;
             internal int Active; // conversions running; the host-side ones enter the world per element
             internal void Reset() { if (Active == 0) _elems = _bytes = 0; }
-            internal void Charge(object? v)
+            internal void Charge(object? v) => Add(v is string s ? Encoding.UTF8.GetByteCount(s) : v is byte[] raw ? raw.Length : 0);
+            internal void Add(long bytes) // one element of this many bytes
             {
-                _elems++;
-                if (v is string s) _bytes += Encoding.UTF8.GetByteCount(s);
-                else if (v is byte[] raw) _bytes += raw.Length;
+                _elems++; _bytes += bytes;
                 if (_elems > MaxElems || _bytes > MaxBytes) throw new InvalidCastException("hlua: value too large to convert");
             }
         }
 
         internal static object? Convert(object? v, Type type, Budget? b = null)
         {
-            b ??= (v as LuaTable)?.World.Budget ?? new Budget(); // a lone top-level string is one copy
+            b ??= (v as LuaTable)?.World.BudgetFor(0) ?? new Budget(); // a lone top-level string is one copy
             b.Active++;
             try { return Convert(v, type, 0, b); }
             finally { b.Active--; }

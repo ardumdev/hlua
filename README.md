@@ -10,6 +10,7 @@ hlua is a hardened fork of Lua 5.5.1 for game hosts that run untrusted scripts (
 - Memory limit and VM step budgets (per frame and per call).
 - Values are copied between scripts; functions become proxies.
 - Host callbacks, and a resolver that loads other scripts on first use.
+- Built-in events: scripts `subscribe` to named events; the host (`hlua_fire`) or other scripts (`fire`) fire them, and handlers can change allowed fields or cancel.
 - An FFI-safe C API (`hlua/hlua.h`) and bindings for Rust, C#/.NET and Unity (Mono and IL2CPP).
 
 ## Install
@@ -37,6 +38,9 @@ Release downloads: <https://github.com/ardumdev/hlua/releases>.
 | Use hlua from Rust | [doc/hlua/rust/README.md](doc/hlua/rust/README.md) |
 | Use hlua from C# | [doc/hlua/dotnet/README.md](doc/hlua/dotnet/README.md) |
 | Use hlua in Unity | [doc/hlua/unity/README.md](doc/hlua/unity/README.md) |
+| Use hlua as a plain Lua wrapper in C (no limits) | [doc/hlua/c/plain-lua.md](doc/hlua/c/plain-lua.md) |
+| Use hlua as a plain Lua wrapper in Rust (no limits) | [doc/hlua/rust/plain-lua.md](doc/hlua/rust/plain-lua.md) |
+| Use hlua as a plain Lua wrapper in C# (no limits) | [doc/hlua/dotnet/plain-lua.md](doc/hlua/dotnet/plain-lua.md) |
 | Test my game scripts with `hlua_test` | [doc/hlua/c/testing-scripts.md](doc/hlua/c/testing-scripts.md) |
 | See how it works inside | [doc/hlua/c/internals.md](doc/hlua/c/internals.md) |
 | Browse all the docs | [doc/hlua/README.md](doc/hlua/README.md) |

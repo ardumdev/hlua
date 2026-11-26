@@ -234,12 +234,18 @@ static Vardesc *getlocalvardesc (FuncState *fs, int vidx) {
 ** that is in a register and uses its register index ('ridx') plus one.
 */
 static lu_byte reglevel (FuncState *fs, int nvar) {
+  int top = nvar;  /* hlua */
+  lu_byte r = 0;  /* no variables in registers */
   while (nvar-- > 0) {
     Vardesc *vd = getlocalvardesc(fs, nvar);  /* get previous variable */
-    if (varinreg(vd))  /* is in a register? */
-      return cast_byte(vd->vd.ridx + 1);
+    if (varinreg(vd)) {  /* is in a register? */
+      r = cast_byte(vd->vd.ridx + 1);
+      break;
+    }
   }
-  return 0;  /* no variables in registers */
+  /* hlua: one step per descriptor visited */
+  if (top > 0) lua_countsteps(fs->ls->L, top - (nvar > 0 ? nvar : 0));
+  return r;
 }
 
 
@@ -413,6 +419,7 @@ static int newupvalue (FuncState *fs, TString *name, expdesc *v) {
 */
 static int searchvar (FuncState *fs, TString *n, expdesc *var) {
   int i;
+  int res = -1;  /* not found */
   for (i = cast_int(fs->nactvar) - 1; i >= 0; i--) {
     Vardesc *vd = getlocalvardesc(fs, i);
     if (varglobal(vd)) {  /* global declaration? */
@@ -423,7 +430,8 @@ static int searchvar (FuncState *fs, TString *n, expdesc *var) {
       else {  /* global name */
         if (eqstr(n, vd->vd.name)) {  /* found? */
           init_exp(var, VGLOBAL, fs->firstlocal + i);
-          return VGLOBAL;
+          res = VGLOBAL;
+          break;
         }
         else if (var->u.info == -1)  /* active preambular declaration? */
           var->u.info = -2;  /* invalidate preambular declaration */
@@ -437,10 +445,14 @@ static int searchvar (FuncState *fs, TString *n, expdesc *var) {
         if (vd->vd.kind == RDKVAVAR)  /* vararg parameter? */
           var->k = VVARGVAR;
       }
-      return cast_int(var->k);
+      res = cast_int(var->k);
+      break;
     }
   }
-  return -1;  /* not found */
+  /* hlua: one step per descriptor visited */
+  if (fs->nactvar > 0)
+    lua_countsteps(fs->ls->L, cast_int(fs->nactvar) - (i > 0 ? i : 0));
+  return res;
 }
 
 
@@ -612,6 +624,7 @@ static void closegoto (LexState *ls, int g, Labeldesc *label, int bup) {
     gt->pc++;  /* must point to jump instruction */
   }
   luaK_patchlist(ls->fs, gt->pc, label->pc);  /* goto jumps to label */
+  lua_countsteps(ls->L, gl->n - 1 - g);  /* hlua: one step per element shifted */
   for (i = g; i < gl->n - 1; i++)  /* remove goto from pending list */
     gl->arr[i] = gl->arr[i + 1];
   gl->n--;
@@ -625,11 +638,15 @@ static void closegoto (LexState *ls, int g, Labeldesc *label, int bup) {
 */
 static Labeldesc *findlabel (LexState *ls, TString *name, int ilb) {
   Dyndata *dyd = ls->dyd;
+  int first = ilb;  /* hlua */
   for (; ilb < dyd->label.n; ilb++) {
     Labeldesc *lb = &dyd->label.arr[ilb];
-    if (eqstr(lb->name, name))  /* correct label? */
+    if (eqstr(lb->name, name)) {  /* correct label? */
+      lua_countsteps(ls->L, ilb - first + 1);  /* hlua: one step per entry visited */
       return lb;
+    }
   }
+  lua_countsteps(ls->L, ilb - first);  /* hlua */
   return NULL;  /* label not found */
 }
 
@@ -700,6 +717,7 @@ static void solvegotos (FuncState *fs, BlockCnt *bl) {
   int igt = bl->firstgoto;  /* first goto in the finishing block */
   while (igt < gl->n) {   /* for each pending goto */
     Labeldesc *gt = &gl->arr[igt];
+    lua_countsteps(ls->L, 1);  /* hlua: one step per pending goto visited */
     /* search for a matching label in the current block */
     Labeldesc *lb = findlabel(ls, gt->name, bl->firstlabel);
     if (lb != NULL)  /* found a match? */

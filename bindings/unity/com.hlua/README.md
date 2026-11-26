@@ -55,10 +55,26 @@ public class LuaDemo : MonoBehaviour
 The Console shows `2 + 3 = 5`, `hello from m` and `error: m:3: no ammo`.
 
 Rules that matter:
-- One thread per world: use it from the main thread.
+- One thread per world: use it from the main thread. Do not hand a world to Unity Jobs or `Task.Run`.
 - Create the world in `Awake`, dispose it in `OnDestroy`, call `Tick()` once per frame.
 - An exception in a callback reaches your code as `LuaException`; the script only sees "callback failed".
 
+## Events
+
+Scripts loaded with `LuaLibs.Safe` can `subscribe("name", function(e, source) ... end)`; the host fires the event with `LuaWorld.Fire`. Handlers can change the fields you mark writable (`event_set`) or cancel the event (`return false`). Untested sketch; the tested C# examples are in [callbacks](https://github.com/ardumdev/hlua/blob/main/doc/hlua/dotnet/callbacks.md#events-subscribers-can-change-or-cancel).
+
+```csharp
+// in a MonoBehaviour that owns the LuaWorld `world`
+void Hit(string target, long amount)
+{
+    using var e = world.CreateTable();
+    e["target"] = target;
+    e["amount"] = amount;
+    var fired = world.Fire("damage", e, "amount"); // handlers may change "amount"
+    if (!fired.Cancelled) health -= e.Get<long>("amount");
+}
+```
+
 ## More
 
-Full documentation: [Unity guide](https://github.com/ardumdev/hlua/blob/main/doc/hlua/unity/README.md), [.NET API](https://github.com/ardumdev/hlua/blob/main/doc/hlua/dotnet/README.md), [values and tables](https://github.com/ardumdev/hlua/blob/main/doc/hlua/dotnet/values-and-tables.md), [callbacks](https://github.com/ardumdev/hlua/blob/main/doc/hlua/dotnet/callbacks.md).
+Full documentation: [Unity guide](https://github.com/ardumdev/hlua/blob/main/doc/hlua/unity/README.md), [.NET API](https://github.com/ardumdev/hlua/blob/main/doc/hlua/dotnet/README.md), [values and tables](https://github.com/ardumdev/hlua/blob/main/doc/hlua/dotnet/values-and-tables.md), [callbacks](https://github.com/ardumdev/hlua/blob/main/doc/hlua/dotnet/callbacks.md), [coroutines and threads](https://github.com/ardumdev/hlua/blob/main/doc/hlua/dotnet/coroutines-and-threads.md).

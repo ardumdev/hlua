@@ -505,6 +505,52 @@ LUA_API const void *lua_topointer (lua_State *L, int idx) {
 }
 
 
+static const char shownids = 0;  /* hlua: registry key of the shown-id table */
+
+/*
+** hlua: lua_topointer for text a script sees. With 'showids' set, each
+** object gets the next id from a per-state counter the first time it is
+** shown, kept in a weak-keyed registry table (t[0] is the counter), so
+** the text holds no address bits. May allocate (and so raise errors).
+** shortcut: strings and light values are never removed from weak tables,
+** so their ids stay for the state's life; the memory is charged to it.
+*/
+LUA_API const void *lua_toshownpointer (lua_State *L, int idx) {
+  const void *p = lua_topointer(L, idx);
+  lua_Integer id;
+  if (!G(L)->showids || p == NULL) return p;  /* NULL keeps printing "(null)" */
+  idx = lua_absindex(L, idx);
+  if (!lua_checkstack(L, 4)) luaG_runerror(L, "stack overflow");
+  if (lua_rawgetp(L, LUA_REGISTRYINDEX, &shownids) != LUA_TTABLE) {
+    lua_pop(L, 1);
+    lua_newtable(L);
+    lua_createtable(L, 0, 1);
+    lua_pushliteral(L, "k");
+    lua_setfield(L, -2, "__mode");
+    lua_setmetatable(L, -2);
+    lua_pushvalue(L, -1);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &shownids);
+  }
+  lua_pushvalue(L, idx);
+  if (lua_rawget(L, -2) == LUA_TNIL) {
+    lua_rawgeti(L, -2, 0);
+    id = lua_tointeger(L, -1) + 1;
+    lua_pop(L, 2);
+    lua_pushinteger(L, id);
+    lua_rawseti(L, -2, 0);
+    lua_pushvalue(L, idx);
+    lua_pushinteger(L, id);
+    lua_rawset(L, -3);
+  }
+  else {
+    id = lua_tointeger(L, -1);
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+  return cast_voidp(cast_sizet(id));
+}
+
+
 
 /*
 ** push functions (C -> stack)

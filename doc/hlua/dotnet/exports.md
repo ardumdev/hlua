@@ -11,7 +11,7 @@ Values are copied between scripts, because each script has its own Lua state:
 - nil, booleans, numbers and strings are copied.
 - A table is deep-copied with no metatable.
 - A function becomes a proxy. Calling it runs the original in its owner. A proxy whose owner was unloaded fails with `hlua: called function's script was unloaded`.
-- Coroutines and userdata cannot cross: `hlua: cannot pass a thread value`.
+- A coroutine becomes a proxy that `coroutine.resume`, `status` and `close` accept; it runs in its owner. Userdata cannot cross. A coroutine the host receives (a call result, a callback argument, a table key or value) is a `LuaCoroutine` (see [coroutines-and-threads.md](coroutines-and-threads.md)); one from another world is rejected with `hlua: value belongs to another world`.
 
 The resolver, which loads `scripts.<name>` on first use, is covered in [callbacks](callbacks.md#resolver). The examples below load every script by hand with `LuaWorld.Load`, `LuaScript.Call` and `LuaScript.Unload`.
 
@@ -20,6 +20,8 @@ The resolver, which loads `scripts.<name>` on first use, is covered in [callback
 ### 1. One script reads another script's exports
 
 `lib` exports `x`. `main` calls it through `scripts.lib`, and the host calls `main`'s export.
+
+**Test:** `doc_example_csharp_exports_read_exports`
 
 ```csharp
 using System;
@@ -43,6 +45,8 @@ double: 84
 ### 2. Exports are read-only
 
 A script cannot write to another script's exports. Reading your own name gives your own `exports` table.
+
+**Test:** `doc_example_csharp_exports_read_only`
 
 ```csharp
 using System;
@@ -73,6 +77,8 @@ own: true
 
 With no resolver installed, a name that is not loaded fails with `hlua: no script named '<name>'`. The script catches it with `pcall`.
 
+**Test:** `doc_example_csharp_exports_missing_script`
+
 ```csharp
 using System;
 using Hlua;
@@ -97,6 +103,8 @@ try: player:3: hlua: no script named 'boss'
 ### 4. Values that cross
 
 A table arrives as a deep copy with no metatable. A function arrives as a proxy: calling it runs the original in `lib`, so the counter keeps its state there.
+
+**Test:** `doc_example_csharp_exports_values_cross`
 
 ```csharp
 using System;
@@ -139,6 +147,8 @@ counter: 2
 
 A view taken before the unload fails until a script of that name is loaded again. The same view then reads the new exports.
 
+**Test:** `doc_example_csharp_exports_unload_reload`
+
 ```csharp
 using System;
 using Hlua;
@@ -167,96 +177,153 @@ after unload: main:3: hlua: no script named 'lib'
 level 2
 ```
 
-### Example: events (subscribe through exports)
+### Example: events between scripts
 
-A script can offer an event by exporting `subscribe` and `unsubscribe`. A subscriber passes one of its own functions. The function arrives as a proxy, so the publisher calls it and it runs in the subscriber. No new API is needed.
+Scripts with `LuaLibs.Events` (part of `LuaLibs.Safe`) can fire events at each other with the built-in globals, with no exports and no host callbacks. Subscribers use `subscribe(event, handler)`; a handler is `function(e, source)`, may change the event with `event_set(key, value)` (only fields the firer lists as writable; here `price`) and cancels it with `return false`. The details are in [callbacks, events](callbacks.md#events-subscribers-can-change-or-cancel).
 
 ```lua
--- shop (publisher)
-local handlers = {}
-function exports.subscribe(fn) handlers[#handlers + 1] = fn end
-function exports.unsubscribe(fn)
-  for i, h in ipairs(handlers) do if h == fn then table.remove(handlers, i) return end end
-end
-function exports.count() return #handlers end
-function exports.buy(playerId, itemId)
-  for i = #handlers, 1, -1 do
-    local ok, err = pcall(handlers[i], playerId, itemId)
-    if not ok and tostring(err):find("script was unloaded", 1, true) then table.remove(handlers, i) end
-  end
+-- shop.lua
+exports.buy = function(player, item, price)
+  local ok, e, failed = fire("bought", { player = player, item = item, price = price }, { "price" })
+  return (ok and "price " .. e.price or "cancelled") .. ", failed " .. failed
 end
 
--- quests (subscriber)
-function exports.onItemBought(playerId, itemId) last = playerId .. " bought " .. itemId end
-function exports.last() return last end
-function exports.stop() scripts.shop.unsubscribe(exports.onItemBought) end
-scripts.shop.subscribe(exports.onItemBought)
+-- bad.lua
+subscribe("bought", function() error("boom") end)
+
+-- discount.lua
+subscribe("bought", function(e)
+  if e.item == "sword" then e.price = event_set("price", e.price // 2) end
+end)
+
+-- guard.lua
+subscribe("bought", function(e)
+  if e.player == "mallory" then return false end
+end)
+
+-- quests.lua
+local last
+local function on_bought(e) last = e.player .. " bought " .. e.item end
+subscribe("bought", on_bought)
+exports.last = function() return last end
+exports.stop = function() return unsubscribe("bought", on_bought) end
 ```
 
-`bad` is a second subscriber whose handler always errors. The host publishes with `shop.buy`, then unsubscribes `quests` and unloads `bad`:
+Handlers run in load order: `bad`, `discount` (halves the price of a sword), `guard` (cancels `mallory`'s purchases), `quests`. The host buys, then unsubscribes `quests` and unloads `bad`:
+
+**Test:** `doc_example_csharp_exports_events`
 
 ```csharp
 using System;
 using Hlua;
 
 const string ShopCode = @"
-local handlers = {}
-function exports.subscribe(fn) handlers[#handlers + 1] = fn end
-function exports.unsubscribe(fn)
-  for i, h in ipairs(handlers) do if h == fn then table.remove(handlers, i) return end end
+exports.buy = function(player, item, price)
+  local ok, e, failed = fire('bought', { player = player, item = item, price = price }, { 'price' })
+  return (ok and 'price ' .. e.price or 'cancelled') .. ', failed ' .. failed
 end
-function exports.count() return #handlers end
-function exports.buy(playerId, itemId)
-  for i = #handlers, 1, -1 do
-    local ok, err = pcall(handlers[i], playerId, itemId)
-    if not ok and tostring(err):find(""script was unloaded"", 1, true) then table.remove(handlers, i) end
-  end
-end
-";
-
-const string QuestsCode = @"
-function exports.onItemBought(playerId, itemId) last = playerId .. "" bought "" .. itemId end
-function exports.last() return last end
-function exports.stop() scripts.shop.unsubscribe(exports.onItemBought) end
-scripts.shop.subscribe(exports.onItemBought)
 ";
 
 const string BadCode = @"
-function exports.onItemBought() error(""boom"") end
-scripts.shop.subscribe(exports.onItemBought)
+subscribe('bought', function() error('boom') end)
+";
+
+const string DiscountCode = @"
+subscribe('bought', function(e)
+  if e.item == 'sword' then e.price = event_set('price', e.price // 2) end
+end)
+";
+
+const string GuardCode = @"
+subscribe('bought', function(e)
+  if e.player == 'mallory' then return false end
+end)
+";
+
+const string QuestsCode = @"
+local last
+local function on_bought(e) last = e.player .. ' bought ' .. e.item end
+subscribe('bought', on_bought)
+exports.last = function() return last end
+exports.stop = function() return unsubscribe('bought', on_bought) end
 ";
 
 using var world = new LuaWorld();
 var shop = world.Load("shop", ShopCode, LuaPolicy.Safe);
-var quests = world.Load("quests", QuestsCode, LuaPolicy.Safe);
 var bad = world.Load("bad", BadCode, LuaPolicy.Safe);
+world.Load("discount", DiscountCode, LuaPolicy.Safe);
+world.Load("guard", GuardCode, LuaPolicy.Safe);
+var quests = world.Load("quests", QuestsCode, LuaPolicy.Safe);
 
-shop.Call("buy", "ann", "sword"); // bad runs first and fails; quests still runs
+void Buy(string player, string item, long price) =>
+    Console.WriteLine($"{player} buys {item}: " + shop.Call<string>("buy", player, item, price));
+
+Buy("ann", "sword", 10); // bad fails, discount halves the price
+Buy("mallory", "axe", 8); // guard cancels: quests never runs
 Console.WriteLine("quests saw: " + quests.Call<string>("last"));
-Console.WriteLine("subscribers: " + shop.Call<long>("count"));
 
-quests.Call("stop"); // quests unsubscribes its own function
-Console.WriteLine("subscribers: " + shop.Call<long>("count"));
+Console.WriteLine("quests stops: " + quests.Call<bool>("stop"));
+Buy("bob", "axe", 8); // quests no longer receives the event
+Console.WriteLine("quests saw: " + quests.Call<string>("last"));
 
-bad.Unload(); // its handler is dropped on the next buy
-shop.Call("buy", "bob", "axe");
-Console.WriteLine("subscribers: " + shop.Call<long>("count"));
+bad.Unload(); // an unloaded script's handlers are gone
+Buy("carol", "axe", 8);
 ```
 
 Output:
 
 ```text
+ann buys sword: price 5, failed 1
+mallory buys axe: cancelled, failed 1
 quests saw: ann bought sword
-subscribers: 2
-subscribers: 1
-subscribers: 0
+quests stops: True
+bob buys axe: price 8, failed 1
+quests saw: ann bought sword
+carol buys axe: price 8, failed 0
 ```
 
 What to rely on:
 
-- **Identity.** The same function always gives the same proxy, so `unsubscribe(exports.onItemBought)` matches what `subscribe` stored.
-- **Copied arguments.** Strings, numbers and booleans are copied into the subscriber; tables are deep copies, so a handler cannot change the publisher's data.
-- **The subscriber pays.** A handler runs in the subscriber's state, so its memory and step budget are the subscriber's. A looping handler fails in its own script and the publisher goes on. It sets its own globals; the publisher cannot see them (`last` above exists only in `quests`).
-- **pcall isolation.** A handler that errors does not stop the other handlers or the `buy` call. It stays subscribed.
-- **Unloaded subscribers.** Calling a proxy whose script was unloaded fails with `script was unloaded`; the publisher above drops it on that error.
-- **Depth limit.** Handlers that publish again nest through cross-script calls, which share one call-depth budget (`hlua: call depth exceeded`).
+- **Copied fields.** The fields table is copied into each handler: strings, numbers and booleans by value, tables as deep copies, so assigning to `e` in a handler never reaches the firer. Changes go through `event_set`, limited to the fields the firer lists as writable (`price`), with the same Lua type.
+- **Modify and cancel.** `event_set` changes the event for later handlers and for the firer (`discount` makes the sword cost 5; `fire` returns the final fields). A handler that returns `false` stops the later handlers (`quests` never sees `mallory`) and `fire` returns `false` as its first result.
+- **Isolation.** A handler that errors does not stop the others or the `buy` call; `fire`'s third result counts the failures (`bad`: 1).
+- **Who pays.** A handler runs in the subscriber's state, so its memory and step budget are the subscriber's. A looping handler fails in its own script and the firer goes on. The firer pays for copying the fields.
+- **Unloading.** An unloaded script's handlers are gone, and `unsubscribe(event, handler)` removes one handler of the script that calls it (`true` if it was subscribed).
+- **Source.** `source` is the name of the firing script (`"host"` for `LuaWorld.Fire`). Events nest at most 8 deep (`hlua: events nested too deeply`).
+
+## Restricting exports
+
+Two opt-in flags in `LuaPolicy.Libs` limit how scripts read each other's exports, and a script-side `trustedonly` table guards single keys. The full rules are in [../c/exports-and-resolver.md](../c/exports-and-resolver.md#restricting-exports); this section shows the C# side.
+
+**Test:** `doc_example_csharp_exports_restricting`
+
+```csharp
+using System;
+using Hlua;
+
+using var world = new LuaWorld();
+world.Load("bank", @"
+trustedonly.balance = true
+exports.balance = function() return 100 end
+", LuaPolicy.Safe);
+
+// NoImport: this mod cannot read other scripts' exports at all.
+var blind = world.Load("blind", @"
+exports.balance = function() return scripts.bank.balance() end
+", new LuaPolicy { Libs = LuaLibs.Safe | LuaLibs.NoImport });
+
+try { blind.Call("balance"); }
+catch (LuaException e) { Console.WriteLine("blind: " + e.Message); }
+```
+
+Output:
+
+```text
+blind: blind:2: hlua: script 'blind' may not use other scripts' exports
+```
+
+- `LuaLibs.NoExport` (`0x20000`): other scripts cannot read this script's exports. The host's `Call` still works.
+- `LuaLibs.NoImport` (`0x40000`): this script cannot read `scripts.<other>`. It can still read its own exports and export.
+- `trustedonly.<key> = true` hides one top-level export from safe scripts. Trusted scripts and the host are not affected.
+
+Both flags are fixed at load and are not in `LuaLibs.Safe` or `LuaLibs.All`, so existing code behaves as before.

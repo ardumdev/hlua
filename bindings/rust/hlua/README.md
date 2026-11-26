@@ -54,11 +54,13 @@ hello from m
 error: m:3: no ammo
 ```
 
+Built-in events (`subscribe`, `event_set`, `World::fire`): see [callbacks](../../../doc/hlua/rust/callbacks.md#events-subscribers-can-change-or-cancel).
+
 Rules that matter:
-- One thread per world. `World` is not `Send`.
+- One thread per world. `World` is not `Send`; create one per thread ([threads](../../../doc/hlua/rust/coroutines-and-threads.md)).
 - Run Lua on a thread with at least 1 MB of stack (macOS secondary threads default to 512 KB).
 - A panic in a callback is rethrown to the host; the script only sees "callback failed". Return `Err(..)` to raise a Lua error with your text.
 
 ## More
 
-Full documentation: [doc/hlua/rust/](../../../doc/hlua/rust/README.md), [values and tables](../../../doc/hlua/rust/values-and-tables.md), [callbacks](../../../doc/hlua/rust/callbacks.md), [exports](../../../doc/hlua/rust/exports.md), [embedding guide](../../../doc/hlua.md).
+Full documentation: [doc/hlua/rust/](../../../doc/hlua/rust/README.md), [values and tables](../../../doc/hlua/rust/values-and-tables.md), [callbacks](../../../doc/hlua/rust/callbacks.md), [exports](../../../doc/hlua/rust/exports.md), [coroutines and threads](../../../doc/hlua/rust/coroutines-and-threads.md), [embedding guide](../../../doc/hlua.md).

@@ -9,6 +9,8 @@ public static class HluaSmoke
     static void Run()
     {
         if (Application.isEditor) return;
+        // The Test Framework's player loads UnityEngine.TestRunner (it gets no -runTests); quitting would kill the run.
+        var underTests = Array.Exists(AppDomain.CurrentDomain.GetAssemblies(), a => a.GetName().Name == "UnityEngine.TestRunner");
         var ok = false;
         try
         {
@@ -21,6 +23,6 @@ public static class HluaSmoke
         }
         catch (Exception e) { Debug.LogException(e); }
         Debug.Log(ok ? "hlua-unity: ok" : "hlua-unity: FAILED");
-        Application.Quit(ok ? 0 : 1);
+        if (!underTests) Application.Quit(ok ? 0 : 1);
     }
 }

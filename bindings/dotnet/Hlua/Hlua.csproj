@@ -7,13 +7,13 @@
     <RootNamespace>Hlua</RootNamespace>
     <AssemblyName>Hlua.Net</AssemblyName>
     <PackageId>Hlua</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>ardumdev</Authors>
     <Description>Sandboxed Lua 5.4 worlds and scripts for .NET, with the native hlua library bundled.</Description>
     <RepositoryUrl>https://github.com/ardumdev/hlua</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>
-  <ItemGroup><InternalsVisibleTo Include="dotnet_hlua" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="dotnet_hlua" /><InternalsVisibleTo Include="dotnet_gameloop" /></ItemGroup>
   <!-- HluaNativeDir: folder with any of win-x64/hlua.dll, linux-x64/libhlua.so, osx/libhlua.dylib; missing ones are skipped -->
   <ItemGroup Condition="'$(HluaNativeDir)' != ''">
     <None Include="$(HluaNativeDir)/win-x64/hlua.dll" Condition="Exists('$(HluaNativeDir)/win-x64/hlua.dll')" Pack="true" PackagePath="runtimes/win-x64/native/" Visible="false" />

@@ -153,7 +153,7 @@ static void test_forward_next_strings_under_gc(void) {
   CHECK(hlua_call(w, s, "handler", NULL, 0, out, 1, &n) == HLUA_OK);
   fn = out[0].ref;
   inner_f = lua_getallocf(w->H, &inner_ud);
-  lua_setallocf(w->H, poison_alloc, NULL);
+  lua_setallocf(w->H, poison_alloc, inner_ud);  /* ud stays the host HScript: copies read it (hlua_int.h) */
   lua_gc(w->H, LUA_GCINC);
   lua_gc(w->H, LUA_GCPARAM, LUA_GCPPAUSE, 0);
   lua_gc(w->H, LUA_GCPARAM, LUA_GCPSTEPSIZE, 0);
@@ -182,18 +182,61 @@ static int registry_size(void) {
   return n;
 }
 
-/* a failed call must release refs already written to out[] */
+/* a failed call must release refs already written to out[]: sweep the host memory cap so that some calls fail
+   while making refs: the ref table grows after the first refs were made (threads now cross, so no value type
+   fails there any more) */
 static void test_partial_results_release_refs(void) {
-  hlua_Script s = load("pr", "exports.mk = function() return {}, coroutine.create(print) end", NULL);
-  hlua_Value out[2];
-  int32_t n;
-  int i, before = 0;
-  for (i = 0; i < 20; i++) {
-    CHECK(hlua_call(w, s, "mk", NULL, 0, out, 2, &n) == HLUA_ERROR);
-    if (i == 4) before = registry_size();
+  hlua_Script s = load("pr", "exports.mk = function() return {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} end", NULL);
+  hlua_Value out[16];
+  hlua_Policy p;
+  int32_t n, j;
+  int i, failed = 0;
+  uint64_t mem, live = hlua_liverefs(w);
+  memset(&p, 0, sizeof p);
+  lua_gc(w->H, LUA_GCCOLLECT);
+  hlua_usage(w, 0, &mem, NULL);
+  for (i = 0; i < 4096; i++) {
+    p.memory = mem + (uint64_t)i;
+    hlua_policy(w, 0, &p);
+    if (hlua_call(w, s, "mk", NULL, 0, out, 16, &n) == HLUA_OK) for (j = 0; j < n; j++) hlua_release(w, out[j].ref);
+    else { failed++; CHECK(hlua_liverefs(w) == live); }
   }
-  CHECK_CONTAINS(hlua_lasterror(w), "cannot pass");
-  CHECK(registry_size() == before);
+  p.memory = 0;
+  hlua_policy(w, 0, &p);
+  CHECK(failed > 0);
+  CHECK(hlua_liverefs(w) == live);
+}
+
+static int has_probe(lua_State *H, int idx) {
+  int r;
+  if (!lua_istable(H, idx)) return 0;
+  lua_pushliteral(H, "probe");
+  r = lua_rawget(H, idx < 0 ? idx - 1 : idx) == LUA_TNUMBER;
+  lua_pop(H, 1);
+  return r;
+}
+
+/* pushes the host table holding probe = 1, then the key "probe"; found by scanning the registry
+   one level deep, so the test never decodes a ref */
+static int push_probe(lua_State *H) {
+  lua_pushnil(H);
+  while (lua_next(H, LUA_REGISTRYINDEX)) {
+    if (has_probe(H, -1)) { lua_remove(H, -2); lua_pushliteral(H, "probe"); return 1; }
+    if (lua_istable(H, -1)) {
+      lua_pushnil(H);
+      while (lua_next(H, -2)) {
+        if (has_probe(H, -1)) {
+          lua_replace(H, -4);  /* table over the registry key */
+          lua_settop(H, -3);
+          lua_pushliteral(H, "probe");
+          return 1;
+        }
+        lua_pop(H, 1);
+      }
+    }
+    lua_pop(H, 1);
+  }
+  return 0;
 }
 
 /* an unconvertible value must leave the caller's key untouched and leak no ref */
@@ -202,11 +245,16 @@ static void test_table_next_unconvertible_value(void) {
   hlua_Ref t, inner = hlua_table_new(w);
   int before;
   lua_State *H = w->H;
-  lua_newtable(H);  /* white-box: the bridge never lets a thread into H, so plant one */
+  t = hlua_table_new(w);
+  key = S("probe"); val = I(1);
+  CHECK(hlua_table_set(w, t, &key, &val) == HLUA_OK);
+  CHECK(push_probe(H));  /* white-box: the bridge never lets a thread into H, so plant one */
+  lua_pushnil(H);
+  lua_rawset(H, -3);  /* drop the probe: the thread must be the only entry */
   lua_pushinteger(H, 1);
   lua_newthread(H);
   lua_rawset(H, -3);
-  t = (hlua_Ref)luaL_ref(H, LUA_REGISTRYINDEX);
+  lua_pop(H, 1);
   memset(&key, 0, sizeof key);
   before = registry_size();
   CHECK(hlua_table_next(w, t, &key, &val) == -1);
@@ -232,6 +280,130 @@ static void test_table_len(void) {
   CHECK_CONTAINS(hlua_lasterror(w), "not a table");
 }
 
+/* a released ref names nothing, even after its slot would have been reused */
+static void test_stale_ref_refused(void) {
+  hlua_Script s = load("st", "exports.fn = function() return function() return 1 end end\n"
+                             "exports.id = function(x) return x end", NULL);
+  hlua_Value out[1], k = S("x"), v, key, a[1];
+  int32_t n;
+  uint64_t len;
+  hlua_Ref old = hlua_table_new(w), oldf, fresh;
+  CHECK(hlua_call(w, s, "fn", NULL, 0, out, 1, &n) == HLUA_OK && out[0].type == HLUA_FUNCTION);
+  oldf = out[0].ref;
+  hlua_release(w, oldf);
+  hlua_release(w, old);
+  fresh = hlua_table_new(w);  /* luaL_ref would hand out the freed slot again */
+  CHECK(hlua_table_get(w, old, &k, &v) == HLUA_ERROR);
+  CHECK_CONTAINS(hlua_lasterror(w), "hlua: invalid or released reference");
+  v = I(7);
+  CHECK(hlua_table_set(w, old, &k, &v) == HLUA_ERROR);
+  CHECK_CONTAINS(hlua_lasterror(w), "hlua: invalid or released reference");
+  CHECK(hlua_table_len(w, old, &len) == HLUA_ERROR);
+  CHECK_CONTAINS(hlua_lasterror(w), "hlua: invalid or released reference");
+  memset(&key, 0, sizeof key);
+  CHECK(hlua_table_next(w, old, &key, &v) == -1);
+  CHECK_CONTAINS(hlua_lasterror(w), "hlua: invalid or released reference");
+  CHECK(hlua_callref(w, oldf, NULL, 0, out, 1, &n) == HLUA_ERROR);
+  CHECK_CONTAINS(hlua_lasterror(w), "hlua: invalid or released reference");
+  a[0] = R(HLUA_TABLE, old);
+  CHECK(hlua_call(w, s, "id", a, 1, out, 1, &n) == HLUA_ERROR);
+  CHECK_CONTAINS(hlua_lasterror(w), "hlua: invalid or released reference");
+  memset(&key, 0, sizeof key);
+  CHECK(hlua_table_next(w, fresh, &key, &v) == 0);  /* untouched */
+  hlua_release(w, fresh);
+}
+
+/* a double release must not let two later refs share one value */
+static void test_double_release_noop(void) {
+  hlua_Value k = S("x"), v = I(1), got;
+  hlua_Ref t = hlua_table_new(w), a, b;
+  hlua_release(w, t);
+  hlua_release(w, t);
+  a = hlua_table_new(w);
+  b = hlua_table_new(w);
+  CHECK(a != b);
+  CHECK(hlua_table_set(w, a, &k, &v) == HLUA_OK);
+  CHECK(hlua_table_get(w, b, &k, &got) == HLUA_OK && got.type == HLUA_NIL);
+  hlua_release(w, a);
+  hlua_release(w, b);
+}
+
+/* releasing a serial this world never issued changes nothing */
+static void test_release_unknown_noop(void) {
+  hlua_Value k = S("x"), v = I(5), got;
+  hlua_Ref t = hlua_table_new(w);
+  hlua_release(w, (t & ~(hlua_Ref)0xffffffffu) | 0x7fffffffu);
+  CHECK(hlua_table_set(w, t, &k, &v) == HLUA_OK);
+  CHECK(hlua_table_get(w, t, &k, &got) == HLUA_OK && got.type == HLUA_INTEGER && got.integer == 5);
+  hlua_release(w, t);
+}
+
+/* white-box: after the serial counter wraps, a new ref skips 0 and serials still live */
+static void test_serial_wrap_skips_live(void) {
+  hlua_World *v = hlua_world_new();
+  hlua_Value k = S("x"), one = I(1), two = I(2), got;
+  hlua_Ref a = hlua_table_new(v), b = hlua_table_new(v), c;  /* serials 1 and 2 */
+  CHECK((uint32_t)a == 1 && (uint32_t)b == 2);
+  v->serial = 0xffffffffu;
+  c = hlua_table_new(v);
+  CHECK((uint32_t)c == 3);
+  CHECK(hlua_table_set(v, a, &k, &one) == HLUA_OK);
+  CHECK(hlua_table_set(v, c, &k, &two) == HLUA_OK);
+  CHECK(hlua_table_get(v, a, &k, &got) == HLUA_OK && got.type == HLUA_INTEGER && got.integer == 1);
+  CHECK(hlua_table_get(v, b, &k, &got) == HLUA_OK && got.type == HLUA_NIL);
+  CHECK(hlua_liverefs(v) == 3);
+  hlua_release(v, a); hlua_release(v, b); hlua_release(v, c);
+  hlua_world_free(v);
+}
+
+/* the live-ref count follows mints and releases only */
+static void test_liverefs_counts(void) {
+  hlua_World *v = hlua_world_new(), *o = hlua_world_new();
+  const char *code = "exports.mk = function() return {} end";
+  hlua_Script s = hlua_load(v, "lr", code, strlen(code), NULL);
+  hlua_Value out[1], key, val;
+  int32_t n;
+  hlua_Ref a, b, other, t;
+  CHECK(s && hlua_liverefs(v) == 0 && hlua_liverefs(NULL) == 0);
+  a = hlua_table_new(v); b = hlua_table_new(v);
+  CHECK(hlua_liverefs(v) == 2);
+  hlua_release(v, a);
+  CHECK(hlua_liverefs(v) == 1);
+  hlua_release(v, a);
+  CHECK(hlua_liverefs(v) == 1);
+  hlua_release(v, (b & ~(hlua_Ref)0xffffffffu) | 0x7fffffffu);
+  other = hlua_table_new(o);
+  hlua_release(v, other);
+  CHECK(hlua_liverefs(v) == 1 && hlua_liverefs(o) == 1);
+  CHECK(hlua_call(v, s, "mk", NULL, 0, out, 1, &n) == HLUA_OK && out[0].type == HLUA_TABLE);
+  CHECK(hlua_liverefs(v) == 2);
+  hlua_release(v, out[0].ref);
+  CHECK(hlua_liverefs(v) == 1);
+  /* white-box (the bridge never lets a thread into H): the value is a table, the key a thread, so the
+     value ref is minted and then must be released when the key fails */
+  t = hlua_table_new(v);
+  key = S("probe"); val = I(1);
+  CHECK(hlua_table_set(v, t, &key, &val) == HLUA_OK);
+  CHECK(push_probe(v->H));
+  lua_pushnil(v->H);
+  lua_rawset(v->H, -3);  /* drop the probe: the thread key must be the only entry */
+  lua_newthread(v->H);
+  lua_newtable(v->H);
+  lua_rawset(v->H, -3);
+  lua_pop(v->H, 1);
+  memset(&key, 0, sizeof key);
+  CHECK(hlua_liverefs(v) == 2);
+  CHECK(hlua_table_next(v, t, &key, &val) == -1);
+  CHECK(hlua_liverefs(v) == 2);
+  hlua_release(v, t);
+  CHECK(hlua_liverefs(v) == 1);
+  hlua_release(v, b);
+  CHECK(hlua_liverefs(v) == 0);
+  hlua_release(o, other);
+  hlua_world_free(v);
+  hlua_world_free(o);
+}
+
 int main(void) {
   w = hlua_world_new();
   MT_RUN(test_host_table_to_script);
@@ -243,6 +415,11 @@ int main(void) {
   MT_RUN(test_partial_results_release_refs);
   MT_RUN(test_table_next_unconvertible_value);
   MT_RUN(test_table_len);
+  MT_RUN(test_stale_ref_refused);
+  MT_RUN(test_double_release_noop);
+  MT_RUN(test_release_unknown_noop);
+  MT_RUN(test_liverefs_counts);
+  MT_RUN(test_serial_wrap_skips_live);
   hlua_world_free(w);
   return MT_DONE();
 }

@@ -157,12 +157,14 @@ static class Program
             violated = true;
             return msg + $" [callee {victim} steps, caller {own}]";
         });
-        Attack("esc_coroutine", "cannot pass a thread value", s =>
+        Attack("esc_coroutine", CallLimit, s =>
         {
             var a = Try(() => Show(s.Call("run")));
-            var b = Try(() => Show(s.Call("give")));
-            if (a != b) violated = true;
-            return a == b ? a : a + " / host: " + b; // same refusal script->script and script->host
+            var victim = known["loop_victim"].Usage.StepsThisFrame;
+            var own = s.Usage.StepsThisFrame;
+            // the coroutine ran in its owner and the owner paid
+            if (victim < 1_000_000 || own >= 10_000) violated = true;
+            return a + $" [owner {victim} steps, caller {own}]";
         });
         // rawset bypasses read-only views, but only in the attacker's own state: the real inventory must stay untouched
         Attack("esc_exports_tamper", "refused=assign,setmeta,meta_index,replace own-view-only=rawset,rawreplace", s =>

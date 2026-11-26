@@ -31,8 +31,64 @@ jobs:
           path: ${{ matrix.libs }}
           if-no-files-found: error
 
+  # C tests and C doc examples under AddressSanitizer + UBSan (use-after-free, overflows, UB)
+  sanitize:
+    runs-on: ubuntu-22.04
+    env:
+      SAN: -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_C_FLAGS=$SAN" "-DCMAKE_EXE_LINKER_FLAGS=$SAN" "-DCMAKE_SHARED_LINKER_FLAGS=$SAN"
+      - run: cmake --build build -j
+      # Rust/.NET load the library into a process without the ASan runtime; they run in the test job
+      - run: ctest --test-dir build --output-on-failure -E "rust|dotnet|csharp|unity|doc_examples_"
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
+
+  # many worlds on many OS threads at once under ThreadSanitizer (the only shared state is the atomic world-tag counter)
+  tsan:
+    runs-on: ubuntu-22.04
+    env:
+      TSAN: -fsanitize=thread
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      # TSan's shadow memory needs the classic 28-bit mmap ASLR (newer runner kernels default higher)
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang "-DCMAKE_C_FLAGS=$TSAN" "-DCMAKE_EXE_LINKER_FLAGS=$TSAN" "-DCMAKE_SHARED_LINKER_FLAGS=$TSAN"
+      - run: cmake --build build -j --target test_hlua_threads test_hlua_worlds
+      - run: ctest --test-dir build --output-on-failure -R "test_hlua_(threads|worlds)"
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+
+  # libFuzzer smoke + 60 s per target; not a release gate (fuzzing can find new bugs at any time)
+  fuzz:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHLUA_FUZZ=ON -DCMAKE_C_COMPILER=clang
+      # only the fuzz targets: other executables don't link against the instrumented libs
+      - run: cmake --build build -j --target $(for d in tests/fuzz/corpus/*/; do echo "fuzz_$(basename "$d")"; done)
+      - run: ctest --test-dir build --output-on-failure -R fuzz_
+      - run: |
+          mkdir -p crashes
+          for d in tests/fuzz/corpus/*/; do
+            n=$(basename "$d")
+            mkdir -p "work/$n"
+            cp -r "$d." "work/$n"
+            "build/fuzz_$n" "work/$n" -max_total_time=60 -timeout=10 -artifact_prefix="$PWD/crashes/"
+          done
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: crashes/
+          if-no-files-found: ignore
+
   release:
-    needs: test
+    needs: [test, sanitize, tsan]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     permissions:

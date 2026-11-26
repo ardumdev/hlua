@@ -32,7 +32,12 @@ void LuaScript.Unregister(string name)
 
 A function registered on the world is visible to every script. If its first parameter is a `LuaScript`, hlua passes the script that made the call. That parameter is optional.
 
+**Test:** `doc_example_csharp_callbacks_world_wide`
+
 ```csharp
+using System;
+using Hlua;
+
 using var world = new LuaWorld();
 var script = world.Load("player_ai", "exports.hello = function() return whoami() end", LuaPolicy.Safe);
 
@@ -51,7 +56,12 @@ player_ai
 
 `LuaScript.Register` adds the global to that script alone. Another script in the same world does not see it.
 
+**Test:** `doc_example_csharp_callbacks_per_script`
+
 ```csharp
+using System;
+using Hlua;
+
 using var world = new LuaWorld();
 var boss = world.Load("boss", "exports.level = function() return bossLevel() end", LuaPolicy.Safe);
 var enemy = world.Load("enemy", "exports.level = function() return bossLevel() end", LuaPolicy.Safe);
@@ -75,7 +85,12 @@ enemy:1: attempt to call a nil value (global 'bossLevel')
 
 After `Unregister`, the global is gone and a call to it is an ordinary Lua error.
 
+**Test:** `doc_example_csharp_callbacks_unregister`
+
 ```csharp
+using System;
+using Hlua;
+
 using var world = new LuaWorld();
 var script = world.Load("m", "exports.hello = function() return whoami() end", LuaPolicy.Safe);
 
@@ -114,7 +129,7 @@ Rules that apply to every shape:
 - Extra arguments are ignored. `add(1, 2, 3)` gives 3.
 - A null return becomes nil.
 - At most 16 results are returned. hlua drops the rest (`MaxOut = 16` in `LuaValues.cs`).
-- Tables and functions the delegate receives, typed or raw, are `LuaTable` and `LuaFunction` objects that the delegate must dispose. hlua releases the ones it does not pass on.
+- Tables, functions and coroutines the delegate receives, typed or raw, are `LuaTable`, `LuaFunction` and `LuaCoroutine` objects that the delegate must dispose. hlua releases the ones it does not pass on.
 - Each call goes through `Delegate.DynamicInvoke`, which is reflection. A callback costs more than a plain C# call.
 - A lambda with explicitly typed parameters can be passed without a cast. Otherwise cast it to a delegate type.
 
@@ -124,7 +139,12 @@ A failed argument conversion is a Lua error, not a host exception. The [exceptio
 
 Each argument converts to the parameter type. A missing one is 0, and an extra one is ignored.
 
+**Test:** `doc_example_csharp_callbacks_arguments`
+
 ```csharp
+using System;
+using Hlua;
+
 using var world = new LuaWorld();
 world.Register("add", (Func<int, int, int>)((a, b) => a + b));
 var script = world.Load("shapes",
@@ -150,7 +170,13 @@ Output:
 
 A `void` callback gives the script no result. A tuple gives one result per item. An array becomes a table.
 
+**Test:** `doc_example_csharp_callbacks_results`
+
 ```csharp
+using System;
+using System.Collections.Generic;
+using Hlua;
+
 using var world = new LuaWorld();
 var chat = new List<string>();
 world.Register("say", (Action<string>)chat.Add);
@@ -186,7 +212,12 @@ hi
 
 `LuaScript` as the first parameter gives the caller. `object?[]` as the last parameter gives every argument as it arrived, including `nil`.
 
+**Test:** `doc_example_csharp_callbacks_caller_raw_args`
+
 ```csharp
+using System;
+using Hlua;
+
 using var world = new LuaWorld();
 world.Register("who", (Func<LuaScript, string>)(caller => caller.Name));
 world.Register("count", (Func<LuaScript, object?[], int>)((caller, args) => args.Length));
@@ -224,7 +255,12 @@ Calling `LuaWorld.Dispose` from inside a callback throws `InvalidOperationExcept
 
 The script passes a string where the callback wants an `int`. The script can catch the error with `pcall` and read the message.
 
+**Test:** `doc_example_csharp_callbacks_bad_argument`
+
 ```csharp
+using System;
+using Hlua;
+
 using var world = new LuaWorld();
 world.Register("add", (Func<int, int, int>)((a, b) => a + b));
 var script = world.Load("errs",
@@ -244,7 +280,12 @@ hlua: expected Int32, got string
 
 Throw `LuaException` to raise a Lua error with a message you choose. If the script does not catch it, the host gets the same text.
 
+**Test:** `doc_example_csharp_callbacks_lua_exception`
+
 ```csharp
+using System;
+using Hlua;
+
 using var world = new LuaWorld();
 world.Register("useItem", (Action)(() => throw new LuaException("useItem: inventory is empty")));
 var script = world.Load("errs", @"
@@ -268,7 +309,13 @@ host: useItem: inventory is empty
 
 An exception that is not a `LuaException` may carry secrets such as file paths. The script only sees `callback failed`. The host gets the original as `InnerException`, even when the script used `pcall`.
 
+**Test:** `doc_example_csharp_callbacks_hidden_exception`
+
 ```csharp
+using System;
+using System.IO;
+using Hlua;
+
 using var world = new LuaWorld();
 world.Register("loadSave", (Action)(() => throw new IOException("C:/secret/save.dat")));
 var script = world.Load("errs",
@@ -307,7 +354,13 @@ Func<string, (string Code, LuaPolicy Policy)?>? LuaWorld.Resolver { get; set; }
 
 The resolver is called the first time a script reads `scripts.lib`. After that the loaded script is reused.
 
+**Test:** `doc_example_csharp_callbacks_resolver_first_use`
+
 ```csharp
+using System;
+using System.Collections.Generic;
+using Hlua;
+
 using var world = new LuaWorld();
 var requested = new List<string>();
 world.Resolver = name =>
@@ -334,7 +387,12 @@ resolver calls: 1
 
 Returning null fails the read in the script. Setting the resolver to null gives a different message. The prefix `main:1:` is the line of the script that made the failing read.
 
+**Test:** `doc_example_csharp_callbacks_resolver_unknown_name`
+
 ```csharp
+using System;
+using Hlua;
+
 using var world = new LuaWorld();
 world.Resolver = name => null;
 var script = world.Load("main",
@@ -358,7 +416,13 @@ main:1: hlua: no script named 'nope'
 
 The script sees `callback failed`. The host gets a `LuaException` with the resolver's exception as `InnerException`.
 
+**Test:** `doc_example_csharp_callbacks_resolver_throws`
+
 ```csharp
+using System;
+using System.IO;
+using Hlua;
+
 using var world = new LuaWorld();
 world.Resolver = name => throw new IOException("mod folder missing");
 var script = world.Load("main", "exports.go = function() return scripts.other.f() end", LuaPolicy.Safe);
@@ -410,7 +474,11 @@ end
 
 The resolver maps `<mod>` to `mods/<mod>/<mod>.lua` and `<mod>.<file>` to `mods/<mod>/<file>.lua`. It checks the name first and accepts one or two segments made only of `A-Z a-z 0-9 _`; names come from untrusted mod scripts, so this blocks path traversal out of `mods/`. A bad name or a missing file gives no script, and the script sees `could not load script`. Mods load with the safe policy. Run the program from the folder that contains `mods/`.
 
+**Test:** `doc_example_csharp_callbacks_mods_folder`
+
 ```csharp
+using System;
+using System.IO;
 using System.Text.RegularExpressions;
 using Hlua;
 
@@ -454,17 +522,195 @@ bad2 -> game:10: hlua: could not load script 'shop.a.b'
 
 `game` is the host's own entry script. `../secret` is refused by hlua before the resolver runs. `shop.a.b` has too many segments, so the resolver returns no script.
 
+## Events subscribers can change or cancel
+
+Scripts with `LuaLibs.Events` (part of `LuaLibs.Safe`) have the globals `subscribe(event, handler)`, `unsubscribe(event, handler)`, `event_set(key, value)` and `fire(event, fields, writable)`. The host fires an event with `LuaWorld.Fire(event, table, writable)`: it builds a table with the fields and lists the ones handlers may change. Each handler is called as `handler(e, source)`: `e` is a copy of the fields, `source` is `"host"` for events the host fired or the name of the script that fired it. Handlers run in script load order, then in subscription order. `Fire` returns a `LuaFireResult` with `Cancelled` and `Failed`.
+
+First, the host creates an event and Lua handles it. Nothing is writable and nothing cancels; each script prints what it got.
+
+```lua
+-- greeter.lua
+subscribe("player_joined", function(e, source)
+  print("greeter: welcome " .. e.name .. " (level " .. e.level .. "), source " .. source)
+end)
+
+-- logger.lua
+subscribe("player_joined", function(e, source)
+  print("logger: " .. e.name .. " joined, source " .. source)
+end)
+```
+
+**Test:** `doc_example_csharp_callbacks_host_event`
+
+```csharp
+using System;
+using Hlua;
+
+const string Greeter = @"
+subscribe('player_joined', function(e, source)
+  print('greeter: welcome ' .. e.name .. ' (level ' .. e.level .. '), source ' .. source)
+end)
+";
+
+const string Logger = @"
+subscribe('player_joined', function(e, source)
+  print('logger: ' .. e.name .. ' joined, source ' .. source)
+end)
+";
+
+using var world = new LuaWorld();
+world.Load("greeter", Greeter, LuaPolicy.Safe);
+world.Load("logger", Logger, LuaPolicy.Safe);
+
+// The event: { name = "ann", level = 3 }
+using var e = world.CreateTable();
+e["name"] = "ann";
+e["level"] = 3;
+
+var fired = world.Fire("player_joined", e);
+Console.WriteLine($"cancelled {(fired.Cancelled ? 1 : 0)}, failed {fired.Failed}");
+```
+
+Output:
+
+```text
+greeter: welcome ann (level 3), source host
+logger: ann joined, source host
+cancelled 0, failed 0
+```
+
+Handlers can also change or cancel the event. Here the host lists `amount` and `bonus` as writable:
+
+```lua
+-- shield.lua
+subscribe("damage", function(e, source)
+  if source ~= "host" then return end  -- ignore events another script faked
+  if e.target == "player" then
+    e.amount = event_set("amount", e.amount // 2)
+  end
+end)
+
+-- god.lua
+subscribe("damage", function(e)
+  if e.target == "king" then return false end
+end)
+
+-- prankster.lua
+local seen, errs = {}, {}
+subscribe("damage", function(e)
+  seen[#seen + 1] = e.target
+  errs = {
+    select(2, pcall(event_set, "target", "nobody")),  -- read-only
+    select(2, pcall(event_set, "amount", "lots")),    -- wrong type
+    select(2, pcall(event_set, "bonus", 1)),          -- writable, but not in the event
+  }
+end)
+exports.report = function()
+  return "saw " .. table.concat(seen, ",") .. "; " .. table.concat(errs, "; ")
+end
+exports.poke = function()
+  return select(2, pcall(event_set, "amount", 1))
+end
+```
+
+**Test:** `doc_example_csharp_callbacks_events`
+
+```csharp
+using System;
+using Hlua;
+
+const string Shield = @"
+subscribe('damage', function(e, source)
+  if source ~= 'host' then return end  -- ignore events another script faked
+  if e.target == 'player' then
+    e.amount = event_set('amount', e.amount // 2)
+  end
+end)
+";
+
+const string God = @"
+subscribe('damage', function(e)
+  if e.target == 'king' then return false end
+end)
+";
+
+const string Prankster = @"
+local seen, errs = {}, {}
+subscribe('damage', function(e)
+  seen[#seen + 1] = e.target
+  errs = {
+    select(2, pcall(event_set, 'target', 'nobody')),  -- read-only
+    select(2, pcall(event_set, 'amount', 'lots')),    -- wrong type
+    select(2, pcall(event_set, 'bonus', 1)),          -- writable, but not in the event
+  }
+end)
+exports.report = function()
+  return 'saw ' .. table.concat(seen, ',') .. '; ' .. table.concat(errs, '; ')
+end
+exports.poke = function()
+  return select(2, pcall(event_set, 'amount', 1))
+end
+";
+
+using var world = new LuaWorld();
+// Handlers run in load order.
+world.Load("shield", Shield, LuaPolicy.Safe);
+world.Load("god", God, LuaPolicy.Safe);
+var prankster = world.Load("prankster", Prankster, LuaPolicy.Safe);
+
+// No event is being handled yet.
+Console.WriteLine("poke: " + prankster.Call<string>("poke"));
+
+void Damage(string target, long amount)
+{
+    using var e = world.CreateTable();
+    e["target"] = target;
+    e["amount"] = amount;
+    var fired = world.Fire("damage", e, "amount", "bonus");
+    Console.WriteLine($"damage on {target}: amount {e.Get<long>("amount")}" + (fired.Cancelled ? " (cancelled)" : ""));
+}
+
+Damage("player", 10);
+Damage("king", 10);
+Damage("orc", 7);
+
+Console.WriteLine("prankster: " + prankster.Call<string>("report"));
+```
+
+Output:
+
+```text
+poke: hlua: event_set called outside an event
+damage on player: amount 5
+damage on king: amount 10 (cancelled)
+damage on orc: amount 7
+prankster: saw player,orc; hlua: event field 'target' is read-only; hlua: event field 'amount' must be a number; hlua: event has no field 'bonus'
+```
+
+The rules:
+
+- Each handler gets a copy `e` of the fields, so editing `e` in place never reaches the host; changes go through `event_set`. After `Fire` the table holds the final values.
+- `event_set(key, value)` changes the event for later handlers and for the host, and returns the new value. It only works inside a handler: outside one it raises `hlua: event_set called outside an event` (the `poke` line).
+- Any field not listed as writable raises `hlua: event field '<key>' is read-only`. A value of another Lua type raises `hlua: event field '<key>' must be a <type>`, and a writable key the event does not have raises `hlua: event has no field '<key>'`. These are normal script errors that `pcall` can catch.
+- A handler that returns `false` cancels the event: later handlers do not run (`prankster` never sees the king) and `LuaFireResult.Cancelled` is true.
+- A handler that raises an error is isolated: it counts in `LuaFireResult.Failed` and the next handler still runs. Handlers run under their own script's budget.
+- A script that fires an event itself is the `source` (`"host"` is not allowed as a script name), so a handler that only trusts the host starts with `if source ~= "host" then return end`. Events nest at most 8 deep (`hlua: events nested too deeply`). For script-to-script events see [exports](exports.md#example-events-between-scripts).
+
 ## Complete example: a host API with a sandboxed mod
 
-This example puts the pieces together. The host registers two validated functions, `log` and `spawn`. It sets a resolver that serves a trusted `core` script and an untrusted `shop` mod. The untrusted `game` script is loaded by the host. The host calls the mod once per frame and then calls `Tick`. The three code blocks below are one program, shown in parts.
+This example puts the pieces together. The host registers two validated functions, `log` and `spawn`. It sets a resolver that serves a trusted `core` script and an untrusted `shop` mod. The untrusted `game` script is loaded by the host. The host calls the mod once per frame and then calls `Tick`. The code below is one program, shown with a comment for each part.
 
 The mod has no `io` library (`hasIo` is false). A bad argument to `spawn` is a Lua error the script can catch with `pcall`, as `badSpawn` shows. Limits are set in the policy: 4 MB of memory and a step budget per frame and per call.
 
-### Part 1: the host functions
-
-Every value from a script is checked. Bad input raises `LuaException`, which the script sees as an error.
+**Test:** `doc_example_csharp_callbacks_complete_example`
 
 ```csharp
+using System;
+using System.Collections.Generic;
+using Hlua;
+
+// Part 1: the host functions. Every value from a script is checked: bad input raises LuaException,
+// which the script sees as an error.
 var entities = new List<(string Kind, double X, double Y)>();
 var logLines = new List<string>();
 var kinds = new HashSet<string> { "goblin", "chest", "tree" };
@@ -502,13 +748,9 @@ double Coord(object? v)
         ? d
         : throw new LuaException("spawn: coordinates must be numbers in [-1000, 1000]");
 }
-```
 
-### Part 2: the resolver and the mods
-
-The resolver serves two scripts by name. `core` is trusted and only holds prices. `shop` is untrusted, so it gets the limited policy.
-
-```csharp
+// Part 2: the resolver and the mods. "core" is trusted and only holds prices;
+// "shop" is untrusted, so it gets the limited policy.
 var untrusted = new LuaPolicy
 {
     Libs = LuaLibs.Safe,
@@ -550,13 +792,8 @@ w.Resolver = name => name switch
 
     _ => null,
 };
-```
 
-### Part 3: load the game and run frames
-
-The `game` script forwards each call to the mod. The host runs 120 frames, then asks the mod a few questions.
-
-```csharp
+// Part 3: the "game" script forwards each call to the mod; the host runs 120 frames, then asks the mod a few questions.
 var game = w.Load("game", @"
     exports.frame = function(n) return scripts.shop.frame(n) end
     exports.buy = function(item, qty) return scripts.shop.buy(item, qty) end

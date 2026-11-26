@@ -779,6 +779,7 @@ typedef struct Table {
   lu_byte flags;  /* 1<<p means tagmethod(p) is not present */
   lu_byte lsizenode;  /* log2 of number of slots of 'node' array */
   unsigned int asize;  /* number of slots in 'array' array */
+  unsigned int seed;  /* hlua: per-table seed for number-key hashes */
   Value *array;  /* array part */
   Node *node;
   struct Table *metatable;

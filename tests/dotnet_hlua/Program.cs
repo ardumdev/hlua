@@ -17,7 +17,18 @@ var t = new Thread(() =>
     s.SetLimits(new LuaPolicy { Libs = LuaLibs.Safe, Memory = 1 << 20, StepsPerCall = 100_000 });
     s.Remove("string.rep");
     Check(Throws<ArgumentException>(() => w.Load("a\0b", "", LuaPolicy.Safe)) != null, "NUL in name");
-    Check((uint)LuaLibs.Safe == 0x3E5, "Safe bits");
+    Check((uint)LuaLibs.Safe == 0x7E5, "Safe bits");
+    Check((uint)LuaLibs.NoExport == 0x20000 && (uint)LuaLibs.NoImport == 0x40000, "NoExport/NoImport bits");
+    foreach (var (pa, pb, want) in new[] {
+        (LuaPolicy.Safe, new LuaPolicy { Libs = LuaLibs.Safe | LuaLibs.NoImport }, false),
+        (new LuaPolicy { Libs = LuaLibs.Safe | LuaLibs.NoExport }, LuaPolicy.Safe, false),
+        (LuaPolicy.Safe, LuaPolicy.Safe, true) })
+    {
+        using var fw = new LuaWorld();
+        fw.Load("a", "exports.f = function() return 1 end", pa);
+        var fb = fw.Load("b", "exports.r = function() return (pcall(function() return scripts.a.f end)) end", pb);
+        Check(fb.Call<bool>("r") == want, "NoExport/NoImport behaviour " + want);
+    }
     Exception? other = null;
     var t2 = new Thread(() => { try { w.Tick(); } catch (Exception x) { other = x; } });
     t2.Start(); t2.Join();
@@ -69,15 +80,23 @@ var t = new Thread(() =>
     Check(tb != null, "table result");
     tb?.Dispose();
     // Call<T> must release results it does not return (refs are reused once freed)
-    var t0 = (LuaTable)c.Call("tbl")[0]!; uint baseRef = t0.Ref; t0.Dispose();
+    var t0 = (LuaTable)c.Call("tbl")[0]!; t0.Dispose();
     Check(t0.Ref == 0, "Dispose releases (Ref zeroed)");
+    {
+        var l0 = w.LiveRefs;
+        var ta = w.CreateTable(); var tb2 = w.CreateTable();
+        Check(w.LiveRefs == l0 + 2, "LiveRefs: two tables");
+        ta.Dispose(); Check(w.LiveRefs == l0 + 1, "LiveRefs: one disposed");
+        var tc = c.Call<LuaTable>("tbl"); Check(w.LiveRefs == l0 + 2, "LiveRefs: returned table");
+        tc.Dispose(); tb2.Dispose(); Check(w.LiveRefs == l0, "LiveRefs: back to start");
+    }
+    var live = w.LiveRefs;
     for (int i = 0; i < 50; i++)
     {
-        c.Call<int>("pair");
-        Throws<InvalidCastException>(() => c.Call<int>("tbl"));
+        c.Call<int>("pair");        Throws<InvalidCastException>(() => c.Call<int>("tbl"));
     }
+    Check(w.LiveRefs == live, "Call<T> does not leak refs");
     var t1 = (LuaTable)c.Call("tbl")[0]!;
-    Check(t1.Ref == baseRef, "Call<T> does not leak refs");
     var kept = c.Call<LuaTable>("tbl"); Check(kept.Ref != 0, "returned table not disposed"); kept.Dispose();
     Check(c.Call("echo", t1)[0] is LuaTable, "LuaTable as argument");
     var fn = (LuaFunction)c.Call("fn")[0]!;
@@ -266,6 +285,45 @@ var t = new Thread(() =>
     Check(sw.ElapsedMilliseconds < 10_000, "budget error comes quickly");
     lr = loop.Call("loop", 5);
     Check((long)lr[0]! == 5, "under-cap repeated calls work; budget resets at the next host entry");
+    // plan 114: enumeration/indexing are budgeted; the callback budget is per calling script
+    {
+        var ew = w.Load("enumbig", @"
+            local s = string.rep('x', 1 << 20) local t = {} for i = 1, 2000000 do t[i] = s end
+            exports.big = function() return t end
+            exports.huge = function() return {k = string.rep('x', 65 << 20), small = 7} end", LuaPolicy.Trusted);
+        sw.Restart();
+        using (var bt = ew.Call<LuaTable>("big"))
+        {
+            int n = 0;
+            var ex = Throws<InvalidCastException>(() => { foreach (var kv in bt) if (++n > 2000) break; }); // unbudgeted: n reaches 2000 instead
+            Check(ex != null && ex.Message.Contains("value too large to convert"), "enumerating aliased strings hits the budget");
+        }
+        Check(sw.ElapsedMilliseconds < 10_000, "enumeration budget error comes quickly");
+        // non-string elements are charged too (fix round 1): 600k int pairs = 1.2M elements > cap
+        var iw = w.Load("enumints", "local t = {} for i = 1, 600000 do t[i] = i end exports.ints = function() return t end", LuaPolicy.Trusted);
+        using (var it = iw.Call<LuaTable>("ints"))
+        {
+            int n = 0;
+            var ex = Throws<InvalidCastException>(() => { foreach (var kv in it) n++; });
+            Check(ex != null && n < 600000, "enumerating integers hits the element cap");
+        }
+        using (var ht = ew.Call<LuaTable>("huge"))
+        {
+            Check(ht.Get<long>("small") == 7, "indexer reads a normal value");
+            Check(Throws<InvalidCastException>(() => { var _ = ht["k"]; }) != null, "indexer refuses a value over the byte cap");
+        }
+        w.Register("grid3", (Func<int[][], int>)(g => g.Length));
+        w.Register("inc3", (Func<int, int>)(x => x + 1));
+        w.Load("pcb", "exports.f = function() return inc3(1) end", LuaPolicy.Safe);
+        var hostile = w.Load("hostile", @"
+            local r = {} for i = 1, 1000 do r[i] = i end
+            local g = {} for i = 1, 100 do g[i] = r end
+            exports.run = function()
+                for i = 1, 20 do if not pcall(grid3, g) then break end end
+                local ok, v = pcall(scripts.pcb.f) return ok and v or tostring(v)
+            end", LuaPolicy.Safe);
+        Check(hostile.Call("run")[0] is long two && two == 2, "one script exhausting its callback budget leaves another script's callbacks working");
+    }
     w.Register("rr2", (Func<int>)(() => { w.Register("rr2", (Func<int>)(() => 2)); GC.Collect(); GC.WaitForPendingFinalizers(); return 1; }));
     var rrs = w.Load("rrs", "exports.f = function() return rr2() end", LuaPolicy.Safe);
     Check(rrs.Call<int>("f") == 1, "re-register own name inside callback returns normally");
@@ -379,10 +437,387 @@ var t = new Thread(() =>
         shop.Call("buy", "dan", "map");
         Check(q3.Call<string>("last") == "dan:map", "events: later buys still work");
     }
+    {   // GetScript / CollectGarbage
+        var gs = new LuaWorld();
+        var gm = gs.Load("gmain", @"
+            exports.fill = function() big = {} for i = 1, 20000 do big[i] = {i} end end
+            exports.drop = function() big = nil end
+            exports.hi = function() return 7 end
+            exports.gc = function() return collect_me() end", LuaPolicy.Safe);
+        Check(ReferenceEquals(gs.GetScript("gmain"), gm), "GetScript returns the load handle");
+        Check(gs.GetScript("nope") == null, "GetScript missing -> null");
+        gs.Resolver = n => n == "glib" ? ("exports.f = function() return 42 end", LuaPolicy.Safe) : null;
+        Check(gs.GetScript("glib") == null, "GetScript never calls the resolver");
+        var gl = gs.Load("glib", "exports.f = function() return 42 end", LuaPolicy.Safe);
+        var gl2 = gs.GetScript("glib");
+        Check(gl2 != null && gl2.Name == "glib" && gl2.Call<int>("f") == 42 && gl2.Usage.Memory > 0, "looked-up handle calls and has usage");
+        Check(ReferenceEquals(gl, gl2), "same handle for the same id");
+        gl.Unload();
+        Check(gs.GetScript("glib") == null, "GetScript after Unload -> null");
+        gs.Resolver = n => n == "rl2" ? ("exports.g = function() return 1 end", LuaPolicy.Safe) : null;
+        var rl = gs.Load("holder", "exports.use = function() return scripts.rl2.g() end", LuaPolicy.Safe);
+        Check(rl.Call<int>("use") == 1, "resolver loads rl2");
+        var r2 = gs.GetScript("rl2");
+        Check(r2 != null && r2.Name == "rl2" && r2.Call<int>("g") == 1, "GetScript of a resolver-loaded script");
+        gm.Call("fill");
+        ulong full = gm.Usage.Memory;
+        gm.Call("drop");
+        gm.CollectGarbage();
+        Check(gm.Usage.Memory < full / 2, "CollectGarbage lowers usage");
+        var ge = Throws<LuaException>(() => gl.CollectGarbage());
+        Check(ge != null && ge.Message.Contains("unknown script"), "CollectGarbage on unloaded script");
+        string? inCb = null;
+        gs.Register("collect_me", (Func<LuaScript, int>)(caller => { inCb = Throws<LuaException>(caller.CollectGarbage)?.Message; return 1; }));
+        gm.Call("gc");
+        Check(inCb != null && inCb.Contains("script is running"), "CollectGarbage of the calling script in a callback");
+        string? finUnload = null;
+        gs.Register("despawn", (Func<LuaScript, int>)(caller => { finUnload = Throws<LuaException>(caller.Unload)?.Message ?? "unloaded"; return 1; }));
+        var fin = gs.Load("fin", "keep = setmetatable({}, {__gc = function() despawn() end}) exports.drop = function() keep = nil end", LuaPolicy.Trusted);
+        fin.Call("drop");
+        fin.CollectGarbage();
+        Check(finUnload != null && finUnload.Contains("script is running") && ReferenceEquals(gs.GetScript("fin"), fin), "Unload of the caller from its finalizer");
+        gs.Dispose();
+    }
+    {   // plan 79: marshalling edge cases
+        var me = w.Load("edges", @"
+            exports.echo = function(...) return ... end
+            exports.nan = function() return 0/0 end
+            exports.inf = function() return 1/0 end
+            exports.ninf = function() return -1/0 end
+            exports.nz = function() return -0.0 end
+            exports.three = function() return 3.0 end
+            exports.maxi = function() return math.maxinteger end
+            exports.mini = function() return math.mininteger end
+            exports.p63 = function() return 2^63 end
+            exports.bytes = function() return 'a\0b\255' end
+            exports.big = function() local t = {} for i = 1, 100000 do t[i] = i end return t end
+            exports.cyc = function() local t = {} t.self = t return t end
+            exports.shared = function() local s = {7} return {a = s, b = s} end
+            exports.many = function() return 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17 end", LuaPolicy.Trusted);
+        foreach (var n in new[] { "nan", "inf", "ninf" })
+        {
+            Check(double.IsNaN(me.Call<double>(n)) == (n == "nan") && me.Call(n)[0] is double, n + " as double/object");
+            Check((n == "nan" ? (Exception?)Throws<InvalidCastException>(() => me.Call<long>(n)) : Throws<OverflowException>(() => me.Call<long>(n))) != null, n + " into Call<long>");
+            Check((n == "nan" ? (Exception?)Throws<InvalidCastException>(() => me.Call<int>(n)) : Throws<OverflowException>(() => me.Call<int>(n))) != null, n + " into Call<int>");
+        }
+        Check(double.IsPositiveInfinity(me.Call<double>("inf")) && double.IsNegativeInfinity(me.Call<double>("ninf")), "inf/-inf as double");
+        Check(me.Call("inf")[0] is double, "inf as object is double");
+        Check(double.IsNaN(me.Call<double>("echo", double.NaN)) && double.IsNegativeInfinity(me.Call<double>("echo", double.NegativeInfinity)), "NaN/-inf round-trip");
+        Check(double.IsNegative(me.Call<double>("nz")) && me.Call<double>("nz") == 0.0, "-0.0 keeps its sign");
+        Check(me.Call("nz")[0] is double nzd && double.IsNegative(nzd), "-0.0 as object");
+        Check(me.Call("three")[0] is double d3 && d3 == 3.0, "3.0 stays a double as object");
+        Check(me.Call<long>("three") == 3 && me.Call<int>("three") == 3, "3.0 narrows to 3");
+        Check(me.Call("echo", 3)[0] is long, "3 stays an integer as object");
+        Check(me.Call<double>("echo", 3) == 3.0, "3 into Call<double>");
+        Check(Throws<InvalidCastException>(() => me.Call<long>("echo", 1.5)) != null, "1.5 into Call<long>");
+        Check(Throws<InvalidCastException>(() => me.Call<int>("echo", 1.5)) != null, "1.5 into Call<int>");
+        Check(me.Call<long>("maxi") == long.MaxValue && me.Call<long>("mini") == long.MinValue, "maxinteger/mininteger");
+        Check(me.Call("maxi")[0] is long lmx && lmx == long.MaxValue && me.Call<double>("maxi") == 9.2233720368547758E18, "maxinteger as object/double");
+        Check(Throws<OverflowException>(() => me.Call<int>("maxi")) != null && Throws<OverflowException>(() => me.Call<int>("mini")) != null, "limits into Call<int>");
+        Check(me.Call<long>("echo", long.MaxValue) == long.MaxValue && me.Call<long>("echo", long.MinValue) == long.MinValue, "long limits round-trip");
+        Check(Throws<OverflowException>(() => me.Call("echo", 9223372036854775808UL)) != null, "2^63 as ulong argument");
+        Check(me.Call("p63")[0] is double p63 && p63 == 9223372036854775808.0, "2^63 from Lua is a double");
+        Check(Throws<OverflowException>(() => me.Call<long>("p63")) != null, "2^63 into Call<long>");
+        Check(me.Call<double>("p63") == 9223372036854775808.0, "2^63 into Call<double>");
+        Check(me.Call<byte[]>("bytes").SequenceEqual(new byte[] { 97, 0, 98, 255 }), "bytes with NUL and invalid UTF-8");
+        Check(me.Call("bytes")[0] is byte[], "invalid UTF-8 string -> byte[]");
+        var nb = new byte[] { 0, 0xC3, 0x28, 0xFF, 0 };
+        Check(me.Call<byte[]>("echo", nb).SequenceEqual(nb), "byte[] with NUL and invalid UTF-8 round-trip");
+        Check(me.Call("echo", nb)[0] is byte[], "byte[] comes back as byte[]");
+        Check(me.Call<Dictionary<long, long>>("big").Count == 100000, "100k-entry table -> Dictionary");
+        Check(me.Call<long[]>("big").Length == 100000, "100k-entry table -> long[]");
+        using (var cy = me.Call<LuaTable>("cyc"))
+        {
+            using var back = cy["self"] as LuaTable;
+            Check(back != null && back.Length == 0 && back["self"] is LuaTable, "cyclic table walks through LuaTable");
+            (back!["self"] as LuaTable)?.Dispose();
+            var cd = me.Call<Dictionary<string, Dictionary<string, object>>>("cyc"); // characterization test (pins incidental behaviour, not the depth guard): a finite target type ends the walk at the first object-typed value
+            Check(cd["self"]["self"] is LuaTable, "cyclic table -> nested Dictionary terminates at a LuaTable");
+            (cd["self"]["self"] as LuaTable)?.Dispose();
+        }
+        using (var sh = me.Call<LuaTable>("shared"))
+        {
+            using var a = (LuaTable)sh["a"]!; using var b2 = (LuaTable)sh["b"]!;
+            a["x"] = 1;
+            Check(b2["x"] is long bx && bx == 1, "shared table seen through both keys");
+            Check(me.Call<Dictionary<string, long[]>>("shared").Count == 2, "shared table -> Dictionary copies");
+        }
+        { // depth guard (Marshal side): collections nested deeper than MaxDepth=100 are rejected, not recursed into
+            object nest = new List<object>();
+            for (int i = 0; i < 150; i++) nest = new List<object> { nest };
+            Check(Throws<ArgumentException>(() => me.Call("echo", nest)) != null, "collection nested 150 deep is rejected");
+        }
+        var many = me.Call("many");
+        Check(many.Length == 16 && (long)many[15]! == 16, "17 results truncated to 16 (got " + many.Length + ")");
+        Check(me.Call<int>("many") == 1, "Call<int> of 17 results");
+        // a LuaTable/LuaFunction of another world is refused. Two fresh worlds with the same sequence give the
+        // host-held values the same ref index, so without the check world A would get its own value at that index.
+        using var wa = new LuaWorld(); using var wb = new LuaWorld();
+        const string xsrc = "exports.t = function() return {v = NAME} end exports.f = function() return function() return NAME end end exports.peek = function(x) if type(x) == 'table' then return x.v elseif type(x) == 'function' then return x() end return tostring(x) end";
+        var sa = wa.Load("x", xsrc.Replace("NAME", "'A-secret'"), LuaPolicy.Safe);
+        var sb = wb.Load("x", xsrc.Replace("NAME", "'B'"), LuaPolicy.Safe);
+        using var ta = sa.Call<LuaTable>("t"); using var fa = sa.Call<LuaFunction>("f");
+        using var xtb = sb.Call<LuaTable>("t"); using var fb = sb.Call<LuaFunction>("f");
+        wa.Register("give", (Func<object>)(() => xtb));
+        const string xmsg = "hlua: value belongs to another world";
+        foreach (var (what, act) in new (string, Func<object?>)[] {
+            ("LuaTable argument", () => sa.Call<string>("peek", xtb)),
+            ("LuaFunction argument", () => sa.Call<string>("peek", fb)),
+            ("LuaFunction.Call argument", () => fa.Call(xtb)),
+            ("LuaTable value set", () => { ta["k"] = xtb; return null; }),
+            ("LuaTable key set", () => { ta[fb] = 1; return null; }),
+            ("LuaTable key get", () => ta[xtb]),
+            ("nested in a list", () => sa.Call("peek", new List<object> { xtb })) })
+        {
+            object? got = null;
+            var xe = Throws<LuaException>(() => got = act());
+            Check(xe?.Message == xmsg, what + " of another LuaWorld throws LuaException(\"" + xmsg + "\"), got " + (xe?.Message ?? "result " + got));
+        }
+        var cbx = Throws<LuaException>(() => wa.Load("cb", "exports.run = function() return give() end", LuaPolicy.Safe).Call("run"));
+        Check(cbx != null && (cbx.Message + cbx.InnerException?.Message).Contains(xmsg), "callback result of another LuaWorld is refused, got " + cbx?.Message);
+        Check(sa.Call<string>("peek", ta) == "A-secret" && sb.Call<string>("peek", xtb) == "B", "same-world values still pass");
+    }
     w.Dispose();
     Check(Throws<ObjectDisposedException>(() => w.Tick()) != null, "after Dispose");
 }, 1 << 20);
 t.Start(); t.Join();
+
+// plan 80: two worlds on two threads, same script/callback names, each world used only by its own thread
+{
+    const string mainSrc = @"local n = 0
+        function exports.run() n = n + 1; return tag() .. ':' .. scripts.lib.who() .. ':' .. n end
+        function exports.boom() return boom() end
+        function exports.spin() for i = 1, 1e9 do end end";
+    using var bar = new Barrier(2);
+    void Run(string tag)
+    {
+        try
+        {
+            var w = new LuaWorld();
+            w.Resolver = n => n == "lib" ? ("function exports.who() return '" + tag + "-lib' end", LuaPolicy.Safe) : null;
+            w.Register("tag", (Func<string>)(() => tag));
+            w.Register("boom", (Func<string>)(() => tag == "A" ? throw new InvalidOperationException("boom in A") : tag));
+            var s = w.Load("main", mainSrc, new LuaPolicy { Libs = LuaLibs.Safe, StepsPerFrame = 100_000 });
+            string Main(int n) => tag + ":" + tag + "-lib:" + n;
+            bar.SignalAndWait();
+            Check(s.Call<string>("run") == Main(1), tag + " run 1");
+            w.Tick();
+            bar.SignalAndWait();
+            if (tag == "A")
+            {
+                var be = Throws<LuaException>(() => s.Call("boom"));
+                Check(be?.Message == "callback failed" && be.InnerException is InvalidOperationException, "A's failing callback rethrown as LuaException(callback failed, InvalidOperationException)");
+            }
+            else Check(s.Call<string>("boom") == "B", "B's boom of the same name is fine");
+            bar.SignalAndWait();
+            Check(s.Call<string>("run") == Main(2), tag + " run 2 (A rethrows once only)");
+            if (tag == "A") Check(Throws<LuaException>(() => s.Call("spin")) != null, "A spends its frame budget");
+            bar.SignalAndWait();
+            if (tag == "B") { Check(s.Call<string>("run") == Main(3), "B runs while A is out of budget"); w.Tick(); }
+            bar.SignalAndWait();
+            if (tag == "A")
+            {
+                Check(Throws<LuaException>(() => s.Call("run")) != null, "B's tick does not refill A");
+                w.Tick();
+                Check(s.Call<string>("run") == Main(3), "A's own tick refills A");
+                w.Dispose();
+            }
+            bar.SignalAndWait();
+            if (tag == "B") { Check(s.Call<string>("run") == Main(4), "B keeps running after A is disposed"); w.Tick(); w.Dispose(); }
+        }
+        catch (Exception x) { Check(false, "world " + tag + " threw " + x); bar.RemoveParticipant(); }
+    }
+    var ta2 = new Thread(() => Run("A")); var tb2 = new Thread(() => Run("B"));
+    ta2.Start(); tb2.Start(); ta2.Join(); tb2.Join();
+}
+
+// plan 85: host memory cap
+{
+    using var w = new LuaWorld();
+    w.Register("hsink", (Func<string[], int>)(a => a.Length));
+    var s = w.Load("h", "exports.send = function() local t = {} for i = 1, 200 do t[i] = string.rep('x', 1000) .. i end return hsink(t) end", LuaPolicy.Safe);
+    var before = w.HostMemoryUsed;
+    Check(before > 0, "HostMemoryUsed > 0");
+    w.SetHostMemoryLimit(before + 64 * 1024);
+    Check(Throws<LuaException>(() => s.Call("send"))?.Message.Contains("not enough memory") == true, "host cap -> not enough memory");
+    w.SetHostMemoryLimit(0);
+    Check(s.Call<int>("send") == 200, "cap 0 restores");
+    w.Tick();
+    Check(w.HostMemoryUsed != before, "HostMemoryUsed changes after a callback got data");
+}
+
+// plan 94: coroutines reach the host as LuaCoroutine; delegates can yield; no ref leaks
+{
+    const string Gen = "local gen = coroutine.create(function() coroutine.yield(1) coroutine.yield(2) return 3 end) function exports.gen() return gen end";
+    using var w = new LuaWorld();
+    var s = w.Load("g", Gen, LuaPolicy.Safe);
+    using (var co = s.Call<LuaCoroutine>("gen"))
+    {
+        Check(co.Status == LuaCoroutineStatus.Suspended, "new coroutine is suspended");
+        var r = co.Resume();
+        Check(!r.Finished && (long)r.Values[0]! == 1, "resume 1 yields 1");
+        Check(co.Status == LuaCoroutineStatus.Suspended, "still suspended after a yield");
+        r = co.Resume();
+        Check(!r.Finished && (long)r.Values[0]! == 2, "resume 2 yields 2");
+        r = co.Resume();
+        Check(r.Finished && (long)r.Values[0]! == 3, "resume 3 finishes with 3");
+        Check(co.Status == LuaCoroutineStatus.Dead, "finished coroutine is dead");
+        Check(Throws<LuaException>(() => co.Resume())?.Message.Contains("cannot resume dead coroutine") == true, "resume of a dead coroutine fails");
+    }
+
+    // typed resume: same conversion rules as Call<T>; yield vs finish still visible; failed conversion leaks nothing
+    {
+        var ys = w.Load("y", "local co = coroutine.create(function() coroutine.yield(10) return 'done', coroutine.create(print) end) function exports.mk() return co end", LuaPolicy.Safe);
+        using var co = ys.Call<LuaCoroutine>("mk");
+        var l0 = w.LiveRefs;
+        var r = co.Resume<long>();
+        Check(!r.Finished && r.Value == 10, "Resume<T>: yields 10");
+        var r2 = co.Resume<string>();
+        Check(r2.Finished && r2.Value == "done", "Resume<T>: finishes with done");
+        Check(w.LiveRefs == l0, "Resume<T>: extra coroutine result released");
+        var bad = w.Load("b", "local co = coroutine.create(function() return {} end) function exports.mk() return co end", LuaPolicy.Safe);
+        using var bc = bad.Call<LuaCoroutine>("mk");
+        var l1 = w.LiveRefs;
+        Check(Throws<InvalidCastException>(() => bc.Resume<long>()) != null, "Resume<T>: conversion failure throws");
+        Check(w.LiveRefs == l1, "Resume<T>: failed conversion leaks no refs");
+    }
+
+    // a delegate returning LuaYield.With suspends the script coroutine; resume values become the call's results
+    w.Register("wait", (Func<long, object?>)(n => LuaYield.With(n * 10)));
+    var ts = w.Load("t", @"
+        local co = coroutine.create(function() local a = wait(1) local b = wait(2) return a + b end)
+        function exports.task() return co end
+        function exports.outside() return wait(1) end", LuaPolicy.Safe);
+    using (var co = ts.Call<LuaCoroutine>("task"))
+    {
+        var r = co.Resume();
+        Check(!r.Finished && (long)r.Values[0]! == 10, "yielding delegate: first yield 10");
+        r = co.Resume(100L);
+        Check(!r.Finished && (long)r.Values[0]! == 20, "yielding delegate: second yield 20");
+        r = co.Resume(20L);
+        Check(r.Finished && (long)r.Values[0]! == 120, "resume values are the delegate's results");
+    }
+    Check(Throws<LuaException>(() => ts.Call("outside"))?.Message.Contains("attempt to yield from outside a coroutine") == true, "yield outside a coroutine fails");
+
+    // another world rejects it, by argument
+    using var w2 = new LuaWorld();
+    var id = w2.Load("id", "function exports.id(x) return x end", LuaPolicy.Safe);
+    using (var co = s.Call<LuaCoroutine>("gen"))
+        Check(Throws<LuaException>(() => id.Call("id", co))?.Message == "hlua: value belongs to another world", "coroutine of another world is rejected");
+
+    // Dispose and the finalizer release the ref; pairs/get/callback paths hand out coroutines without leaks or restarts
+    w.Register("log", (Action<object?, object?>)((a, b) => { (a as IDisposable)?.Dispose(); (b as IDisposable)?.Dispose(); }));
+    var th = w.Load("th", @"
+        local co = coroutine.create(print)
+        local t = { [co] = true, a = 1, c = co }
+        function exports.t() return t end
+        function exports.co() return 1, co, 'x' end
+        function exports.pass() return log(co, co) end", LuaPolicy.Safe);
+    using var tbl = th.Call<LuaTable>("t");
+    var live = w.LiveRefs;
+    for (int round = 0; round < 3; round++)
+    {
+        int n = 0, cos = 0;
+        foreach (var kv in tbl) { if (kv.Key is LuaCoroutine) cos++; (kv.Key as IDisposable)?.Dispose(); (kv.Value as IDisposable)?.Dispose(); if (++n >= 100) break; }
+        Check(n == 3 && cos == 1, "pairs over a coroutine key gives 3 items without restarting");
+        using (var c = tbl.Get<LuaCoroutine>("c")) Check(c.Status == LuaCoroutineStatus.Suspended, "table get returns a coroutine");
+        th.Call("pass");
+        var res = th.Call("co");
+        Check(res[0] is long && res[1] is LuaCoroutine && res[2] is string, "call returns (1, coroutine, 'x')");
+        (res[1] as IDisposable)?.Dispose();
+        Check(w.LiveRefs == live, "refs stay at baseline in round " + round);
+    }
+    Check(w.LiveRefs == live, "coroutine values leak no refs");
+    Leak2(w);
+    GC.Collect(); GC.WaitForPendingFinalizers();
+    w.Tick();
+    Check(w.LiveRefs == live, "a forgotten LuaCoroutine is released after GC");
+}
+
+// plan 129: LuaWorld.Fire
+{
+    using var w = new LuaWorld();
+    var rec = new List<string>();
+    w.Register("rec", (Action<string>)(s => rec.Add(s)));
+    w.Register("fireInner", (Func<long>)(() => w.Fire("inner", null).Failed));
+    var ev = new LuaPolicy { Libs = LuaLibs.Safe | LuaLibs.Events };
+    w.Load("a", "subscribe('dmg', function(e, src) rec('a:' .. src .. ':' .. e.amount); event_set('amount', e.amount // 2) end)\n" +
+                "subscribe('dmg', function(e) rec('a2') end)\n" +
+                "subscribe('stop', function() rec('s1'); return false end)\n" +
+                "subscribe('stop', function() rec('s2') end)\n" +
+                "subscribe('bad', function() error('boom') end)\n" +
+                "subscribe('bad', function() rec('after-bad') end)\n" +
+                "subscribe('outer', function() rec('inner-failed:' .. fireInner()) end)\n" +
+                "subscribe('inner', function() rec('inner') end)\n" +
+                "subscribe('multi', function(e) event_set('amount', 99); event_set('other', 1) end)\n", ev);
+    using (var f = w.CreateTable())
+    {
+        f["amount"] = 10L;
+        var r = w.Fire("dmg", f, "amount");
+        Check(!r.Cancelled && r.Failed == 0, "Fire dmg result");
+        Check(string.Join(",", rec) == "a:host:10,a2", "Fire runs handlers in order with source host: " + string.Join(",", rec));
+        Check(f.Get<long>("amount") == 5, "event_set result visible in the table");
+    }
+    using (var f = w.CreateTable())
+    {
+        f["amount"] = 10L; f["other"] = 0L;
+        var r = w.Fire("multi", f, "amount");
+        Check(r.Failed == 1 && f.Get<long>("other") == 0, "event_set on a non-writable field leaves it unchanged and fails the handler");
+        f["amount"] = 10L;
+        r = w.Fire("multi", f);
+        Check(r.Failed == 1 && f.Get<long>("amount") == 10 && f.Get<long>("other") == 0, "Fire with no writable names changes nothing");
+        r = w.Fire("multi", f, (string[])null!);
+        Check(r.Failed == 1 && f.Get<long>("amount") == 10, "null writable array is treated as empty");
+    }
+    rec.Clear();
+    Check(w.Fire("stop", null).Cancelled && string.Join(",", rec) == "s1", "return false cancels, null fields ok");
+    rec.Clear();
+    var rb = w.Fire("bad", null);
+    Check(rb.Failed == 1 && !rb.Cancelled && string.Join(",", rec) == "after-bad", "erroring handler counts, next still runs");
+    rec.Clear();
+    w.Fire("outer", null);
+    Check(string.Join(",", rec) == "inner,inner-failed:0", "Fire from a callback inside a handler nests: " + string.Join(",", rec));
+    using var w2 = new LuaWorld();
+    using var t2 = w2.CreateTable();
+    var ex = Throws<LuaException>(() => w.Fire("dmg", t2));
+    Check(ex != null && ex.Message.Contains("another world"), "table of another world throws");
+    Check(Throws<ArgumentException>(() => w.Fire("a\0b", null)) != null, "NUL in event name");
+}
+
+// plan 96: eight OS threads at once, each creating and driving its own worlds (calls, callbacks, coroutines, refs, ticks)
+{
+    const string mainSrc = @"local n = 0
+        function exports.run() n = n + 1; return scripts.lib.who() .. n end
+        function exports.gen() return coroutine.create(function(s) while true do s = s + coroutine.yield(s) end end) end";
+    var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    void Drive(string tag)
+    {
+        try
+        {
+            for (int round = 0; round < 100; round++)
+            {
+                using var w = new LuaWorld();
+                w.Register("tag", (Func<string>)(() => tag));
+                w.Load("lib", "function exports.who() return tag() end", LuaPolicy.Safe);
+                var s = w.Load("main", mainSrc, LuaPolicy.Safe);
+                for (int i = 1; i <= 3; i++) if (s.Call<string>("run") != tag + i) errors.Enqueue(tag + " run " + i);
+                using (var co = s.Call<LuaCoroutine>("gen"))
+                    foreach (var (a, want) in new[] { (1L, 1L), (2L, 3L), (3L, 6L) })
+                        if (co.Resume<long>(a) is var r && (r.Finished || r.Value != want)) errors.Enqueue(tag + " resume " + a);
+                using (var t = w.CreateTable()) { t["k"] = 42L; if (t.Get<long>("k") != 42) errors.Enqueue(tag + " table"); }
+                if (w.LiveRefs != 0) errors.Enqueue(tag + " live refs");
+                w.Tick();
+            }
+        }
+        catch (Exception x) { errors.Enqueue(tag + " threw " + x); }
+    }
+    var ths = Enumerable.Range(0, 8).Select(i => new Thread(() => Drive("t" + i + "-"))).ToList();
+    ths.ForEach(x => x.Start()); ths.ForEach(x => x.Join());
+    Check(errors.IsEmpty, "8 threads x own worlds: " + string.Join("; ", errors));
+}
+
+[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+static void Leak2(LuaWorld w) { var s = w.GetScript("g")!; for (int i = 0; i < 10; i++) s.Call("gen"); }
 
 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
 static void Leak(LuaWorld w) { for (int i = 0; i < 1000; i++) w.CreateTable(); }

@@ -239,6 +239,47 @@ static void test_resolver_stale_error(void) {
                "assert(not ok and e:find(\"could not load script 'nope'\", 1, true), e)") == LUA_OK);
 }
 
+static int bad_resolver(void *ud, hlua_World *rw, const char *name) {
+  (void)ud;
+  nasked++;
+  hlua_load(rw, name, "error('boom')", 13, NULL);  /* fails, leaving a dead slot */
+  return HLUA_ERROR;
+}
+
+/* a name the resolver failed on is not asked again until the script set changes */
+static void test_failed_resolve_cached(void) {
+  hlua_Script c;
+  fresh();
+  c = load("c", "", NULL);
+  hlua_world_resolver(w, bad_resolver, NULL);
+  nasked = 0;
+  CHECK(run(c, "for i = 1, 1000 do\n"
+               "  local ok, e = pcall(function() return scripts.bad end)\n"
+               "  assert(not ok and e:find(\"hlua: could not load script 'bad'\", 1, true), e)\n"
+               "end") == LUA_OK);
+  CHECK(nasked == 1);
+  CHECK(load("other", "", NULL) != 0);  /* the script set changed */
+  CHECK(run(c, "assert(not pcall(function() return scripts.bad end))") == LUA_OK);
+  CHECK(nasked == 2);
+}
+
+static int count_resolver(void *ud, hlua_World *rw, const char *name) {
+  (void)ud; (void)rw; (void)name;
+  nasked++;
+  return HLUA_ERROR;
+}
+
+/* every resolver attempt costs the reader steps */
+static void test_resolve_charged(void) {
+  hlua_Policy p = {HLUA_LIBS_SAFE, 0, 0, 10000};
+  const char *code = "for i = 1, 1000000 do pcall(function() return scripts['n' .. i] end) end";
+  fresh();
+  hlua_world_resolver(w, count_resolver, NULL);
+  nasked = 0;
+  CHECK(hlua_load(w, "greedy", code, strlen(code), &p) == 0);  /* killed by its step limit */
+  CHECK(nasked > 0 && nasked <= 20);
+}
+
 static int leaky_resolver(void *ud, hlua_World *rw, const char *name) {
   (void)ud; (void)name;
   hlua_seterror(rw, "C:\\secret\\path.lua not found");
@@ -411,6 +452,101 @@ static void test_cause_truncated(void) {
   }
 }
 
+/* plan 67: HLUA_NOIMPORT blocks reading other scripts, never runs the resolver; own exports and exporting still work */
+static void test_noimport(void) {
+  static const hlua_Policy noimport = {HLUA_LIBS_SAFE | HLUA_NOIMPORT, 0, 0, 0};
+  hlua_Script a, b;
+  fresh();
+  a = load("a", "function exports.hi() return 'hi' end", NULL);
+  b = load("b", "function exports.yo() return 'yo' end", &noimport);
+  CHECK(a && b);
+  CHECK(run(b, "local ok, e = pcall(function() return scripts.a.hi end)\n"
+               "assert(not ok and e:find(\"hlua: script 'b' may not use other scripts' exports\", 1, true), e)\n"
+               "assert(scripts.b == exports and scripts.b.yo() == 'yo')") == LUA_OK);
+  CHECK(run(a, "assert(scripts.b.yo() == 'yo')") == LUA_OK);
+  hlua_world_resolver(w, resolver, NULL);
+  nresolved = 0;
+  CHECK(run(b, "local ok, e = pcall(function() return scripts.unknown end)\n"
+               "assert(not ok and e:find('may not use other scripts', 1, true), e)") == LUA_OK);
+  CHECK(nresolved == 0);
+}
+
+/* plan 67: HLUA_NOEXPORT hides exports from every script, trusted or not, checked per read; the host still calls */
+static void test_noexport(void) {
+  static const hlua_Policy noexport = {HLUA_LIBS_SAFE | HLUA_NOEXPORT, 0, 0, 0};
+  const char *denied = "local ok, e = pcall(function() return scripts.p.f end)\n"
+                       "assert(not ok and e:find(\"hlua: script 'p' does not export to other scripts\", 1, true), e)";
+  hlua_Script q, p, t;
+  fresh();
+  q = load("q", "function exports.g() return 'qg' end", NULL);
+  p = load("p", "function exports.f() return 'pf' end\nassert(scripts.q.g() == 'qg')", &noexport);
+  t = load("t", "", &trusted);
+  CHECK(q && p && t);
+  CHECK(run(q, denied) == LUA_OK);
+  CHECK(run(t, denied) == LUA_OK);
+  CHECK(hlua_call(w, p, "f", NULL, 0, NULL, 0, NULL) == HLUA_OK);
+}
+
+/* plan 67: a view cached before the target was replaced by a NOEXPORT script is denied too */
+static void test_noexport_cached_view(void) {
+  static const hlua_Policy noexport = {HLUA_LIBS_SAFE | HLUA_NOEXPORT, 0, 0, 0};
+  hlua_Script x, r;
+  fresh();
+  x = load("x", "exports.v = 1", NULL);
+  r = load("r", "view = scripts.x\nassert(view.v == 1)", NULL);
+  CHECK(x && r);
+  CHECK(hlua_unload(w, x) == HLUA_OK);
+  CHECK(load("x", "exports.v = 2", &noexport) != 0);
+  CHECK(run(r, "local ok, e = pcall(function() return scripts.x.v end)\n"
+               "assert(not ok and e:find('does not export to other scripts', 1, true), e)\n"
+               "ok, e = pcall(function() return view.v end)\n"
+               "assert(not ok and e:find('does not export to other scripts', 1, true), e)") == LUA_OK);
+}
+
+/* plan 68: trustedonly.<key> = true hides that one export from untrusted readers; trusted readers and the host still read it */
+static void test_trustedonly(void) {
+  const char *untrusted = "assert(scripts.p.one() == 1)\n"
+                          "local ok, e = pcall(function() return scripts.p.two end)\n"
+                          "assert(not ok and e:find(\"hlua: export 'two' of 'p' is for trusted scripts only\", 1, true), e)";
+  hlua_Script p, u, t;
+  fresh();
+  p = load("p", "function exports.one() return 1 end\nfunction exports.two() return 2 end\ntrustedonly.two = true", NULL);
+  u = load("u", "", NULL);
+  t = load("t", "", &trusted);
+  CHECK(p && u && t);
+  CHECK(run(u, untrusted) == LUA_OK);
+  CHECK(run(t, "assert(scripts.p.one() == 1 and scripts.p.two() == 2)") == LUA_OK);
+  CHECK(hlua_call(w, p, "two", NULL, 0, NULL, 0, NULL) == HLUA_OK);
+}
+
+/* number and boolean keys name the export in the error as Lua prints them */
+static void test_trustedonly_key_types(void) {
+  hlua_Script p, u;
+  fresh();
+  p = load("p", "exports[1] = 1; exports[2.5] = 2; exports[true] = 3; exports[false] = 4\n"
+                "trustedonly[1] = true; trustedonly[2.5] = true; trustedonly[true] = true; trustedonly[false] = true", NULL);
+  u = load("u", "", NULL);
+  CHECK(p && u);
+  CHECK(run(u, "for k, s in pairs({[1] = '1', [2.5] = '2.5', [true] = 'true', [false] = 'false'}) do\n"
+               "  local ok, e = pcall(function() return scripts.p[k] end)\n"
+               "  assert(not ok and e:find(\"hlua: export '\" .. s .. \"' of 'p' is for trusted scripts only\", 1, true), e)\n"
+               "end") == LUA_OK);
+}
+
+/* plan 68: the marker is read per access, and only with raw gets */
+static void test_trustedonly_runtime_raw(void) {
+  hlua_Script p, u;
+  fresh();
+  p = load("p", "function exports.one() return 1 end\nfunction exports.two() return 2 end\ntrustedonly.two = true", NULL);
+  u = load("u", "", NULL);
+  CHECK(p && u);
+  CHECK(run(u, "assert(not pcall(function() return scripts.p.two end))") == LUA_OK);
+  CHECK(run(p, "trustedonly.two = nil") == LUA_OK);
+  CHECK(run(u, "assert(scripts.p.two() == 2)") == LUA_OK);
+  CHECK(run(p, "setmetatable(trustedonly, {__index = function() return true end})") == LUA_OK);
+  CHECK(run(u, "assert(scripts.p.one() == 1 and scripts.p.two() == 2)") == LUA_OK);
+}
+
 int main(void) {
   MT_RUN(test_load_time_call);
   MT_RUN(test_trusted_untrusted);
@@ -423,6 +559,8 @@ int main(void) {
   MT_RUN(test_key_cost);
   MT_RUN(test_resolver_names);
   MT_RUN(test_resolver_stale_error);
+  MT_RUN(test_failed_resolve_cached);
+  MT_RUN(test_resolve_charged);
   MT_RUN(test_resolver_error_hidden);
   MT_RUN(test_view_reload);
   MT_RUN(test_cause_hidden_from_scripts);
@@ -433,6 +571,12 @@ int main(void) {
   MT_RUN(test_cause_truncated);
   MT_RUN(test_load_nesting);
   MT_RUN(test_load_ccalls);
+  MT_RUN(test_noimport);
+  MT_RUN(test_noexport);
+  MT_RUN(test_noexport_cached_view);
+  MT_RUN(test_trustedonly);
+  MT_RUN(test_trustedonly_runtime_raw);
+  MT_RUN(test_trustedonly_key_types);
   hlua_world_free(w);
   return MT_DONE();
 }

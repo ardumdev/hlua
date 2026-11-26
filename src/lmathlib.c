@@ -237,6 +237,7 @@ static int math_min (lua_State *L) {
   int i;
   luaL_argcheck(L, n >= 1, 1, "value expected");
   for (i = 2; i <= n; i++) {
+    lua_countsteps(L, 1);  /* hlua: charge the loop */
     if (lua_compare(L, i, imin, LUA_OPLT))
       imin = i;
   }
@@ -251,6 +252,7 @@ static int math_max (lua_State *L) {
   int i;
   luaL_argcheck(L, n >= 1, 1, "value expected");
   for (i = 2; i <= n; i++) {
+    lua_countsteps(L, 1);  /* hlua: charge the loop */
     if (lua_compare(L, imax, i, LUA_OPLT))
       imax = i;
   }

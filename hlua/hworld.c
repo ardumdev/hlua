@@ -1,5 +1,8 @@
 /* hworld.c — world, script loading and the public hlua functions */
 #include <stdlib.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <string.h>
 #include "lauxlib.h"
 #include "lualib.h"
@@ -67,6 +70,9 @@ static void *hw_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
       (sc->memused > sc->policy.memory ||
        nsize - old > sc->policy.memory - sc->memused))
     return NULL;
+  if (nsize > old && sc == sc->w->capto &&
+      (sc->memused > sc->w->capmax || nsize - old > sc->w->capmax - sc->memused))
+    return NULL;  /* a copy into sc grew past 2x its source's limit (hbridge.c hb_copyn) */
   np = realloc(ptr, nsize);
   if (np == NULL) return nsize <= old ? ptr : NULL;  /* Lua assumes shrink never fails */
   sc->memused = sc->memused - old + nsize;
@@ -80,9 +86,22 @@ static void hw_freescript(HScript *sc) {
   free(sc);
 }
 
+/* process-wide: worlds may be created on several threads at once; 0 = tags exhausted (2^31 worlds on MSVC) */
+static uint32_t hw_newtag(void) {
+#if defined(_MSC_VER)
+  static volatile long n;
+  long t = _InterlockedIncrement(&n);
+  return t > 0 ? (uint32_t)t : 0;
+#else
+  static uint32_t n;
+  return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+#endif
+}
+
 hlua_World *hlua_world_new(void) {
   hlua_World *w = (hlua_World *)calloc(1, sizeof(hlua_World));
   if (!w) return NULL;
+  if (!(w->tag = hw_newtag())) { free(w); return NULL; }
   w->nextid = 1;
   w->host = (HScript *)calloc(1, sizeof(HScript));
   if (!w->host) { free(w); return NULL; }
@@ -97,6 +116,8 @@ hlua_World *hlua_world_new(void) {
 void hlua_world_free(hlua_World *w) {
   size_t i;
   if (!w) return;
+  if (w->depth) { w->freeing = 1; return; }  /* inside a callback/resolver/finalizer: its frames still use the world; hw_freeing frees it */
+  w->depth++;  /* a close-time finalizer's callback that frees the world again only marks it */
   for (i = 0; i < w->nscripts; i++) {
     HScript *sc = w->scripts[i];
     w->scripts[i] = NULL;  /* closing later scripts queues releases: owners must look gone */
@@ -107,10 +128,18 @@ void hlua_world_free(hlua_World *w) {
   w->nscripts = 0;
   hw_freescript(w->host);
   free(w->pending);  /* every owner is closed: nothing left to release */
+  free(w->pendidx);
   for (i = 0; i < w->ncbs; i++) free(w->cbs[i].name);
   free(w->cbs);
   free(w->lasterror);
   free(w);
+}
+
+int hw_freeing(hlua_World *w, int leaving) {
+  if (!w->freeing) return 0;
+  if (leaving && !w->depth) hlua_world_free(w);
+  else hw_seterr(w, HW_FREEING, 0);
+  return 1;
 }
 
 const char *hlua_lasterror(hlua_World *w) {
@@ -127,10 +156,17 @@ typedef struct HLoad { int libs, trusted; const char *name, *code; size_t len; h
 static int hw_prepare(lua_State *L) {
   HLoad *ld = (HLoad *)lua_touserdata(L, 1);
   luaL_openselectedlibs(L, ld->libs, 0);
-  if (!ld->trusted) hw_applysafe(L);
+  hb_installco(L);
+  if (!ld->trusted) {
+    hw_applysafe(L);
+    G(L)->showids = 1;  /* tostring/%p show ids, not host addresses */
+  }
   lua_newtable(L);
   lua_setglobal(L, "exports");
+  lua_newtable(L);
+  lua_setglobal(L, "trustedonly");
   hx_install(L);
+  if (ld->libs & HLUA_LIB_EVENTS) he_install(L);
   hf_installall(L, ld->w);  /* before the chunk runs */
   lua_pushfstring(L, "=%s", ld->name);  /* chunkname */
   if (luaL_loadbufferx(L, ld->code, ld->len, lua_tostring(L, -1), "t") != LUA_OK)
@@ -139,8 +175,15 @@ static int hw_prepare(lua_State *L) {
 }
 
 static hlua_Script hw_fail(hlua_World *w, HScript *sc, const char *msg) {
+  char *e;
   hw_seterr(w, msg, 1);  /* copy before the state (owner of msg) is closed */
+  e = w->lasterror;  /* close-time finalizer callbacks reset lasterror: put it back after */
+  w->lasterror = NULL;
+  w->depth++;  /* close-time finalizer callbacks anchor above the caller's results */
   hw_freescript(sc);
+  w->depth--;
+  free(w->lasterror);
+  w->lasterror = e;
   return 0;
 }
 
@@ -155,12 +198,17 @@ hlua_Script hlua_load(hlua_World *w, const char *name, const char *code,
   int st;
   if (!w) return 0;
   hw_enter(w);
+  if (hw_freeing(w, 0)) return 0;
   if (!name || !*name) { hw_seterr(w, "script name must not be empty", 0); return 0; }
+  /* "host" is the source handlers see for host-fired events: a script with that name could fake them */
+  if (!strcmp(name, "host")) { hw_seterr(w, "script name 'host' is reserved", 0); return 0; }
   if (!code && len > 0) { hw_seterr(w, "no code", 0); return 0; }
-  if (hw_byname(w, name)) {
-    lua_pushfstring(w->H, "script '%s' already loaded", name);
-    hw_seterr(w, lua_tostring(w->H, -1), 0);
-    lua_pop(w->H, 1);
+  if (hw_byname(w, name)) {  /* text built outside H: unprotected, H may be at its memory cap */
+    size_t n = strlen(name) + 32;
+    char *m = (char *)malloc(n);
+    if (m) snprintf(m, n, "script '%s' already loaded", name);
+    hw_seterr(w, m ? m : "not enough memory", 0);
+    free(m);
     return 0;
   }
   if (!p) p = &safe;
@@ -174,11 +222,13 @@ hlua_Script hlua_load(hlua_World *w, const char *name, const char *code,
   if (!L) return hw_fail(w, sc, "not enough memory");
   lua_sethook(L, hw_hook, LUA_MASKCOUNT, HLUA_HOOKSTEP);  /* every script: limits may be set later */
   G(L)->finpause = hs_finpause;
+  G(L)->arm = hs_arm;
   ns = (HScript **)realloc(w->scripts, (w->nscripts + 1) * sizeof(HScript *));
   if (!ns) return hw_fail(w, sc, "not enough memory");
   w->scripts = ns;
   /* id and slot before the chunk runs: a loading script must never look like the host (id 0) */
   sc->id = w->nextid++;
+  /* shortcut: a failed load leaves one NULL slot for good (ids are never reused), bounded by the per-caller negative cache in hx_find; upgrade with an id->slot map */
   w->scripts[w->nscripts++] = sc;  /* slot index == id - 1 */
   ld.libs = (int)(p->libs & (HLUA_LIBS_ALL & ~HLUA_LIB_TRUSTED));
   if (!(p->libs & HLUA_LIB_TRUSTED))
@@ -194,38 +244,53 @@ hlua_Script hlua_load(hlua_World *w, const char *name, const char *code,
   sc->loading = 1;
   saved = L->nCcalls;
   if (w->ccalls) L->nCcalls = (saved & HB_NNYMASK) | w->ccalls;  /* resolver load: caller's count (hx_find) */
+  w->depth++;  /* callbacks of the chunk anchor above the caller's results */
   st = hs_pcall(sc, L, 0, 0);
+  w->depth--;
   L->nCcalls = saved;
   sc->loading = 0;
   if (st != LUA_OK) goto err;
-  return sc->id;
+  w->scriptsgen++;
+  return hw_freeing(w, 1) ? 0 : sc->id;
 err:
   /* lua_tostring on a non-string converts in place (allocates, unprotected) */
   msg = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : NULL;
   w->scripts[sc->id - 1] = NULL;  /* as hlua_unload: the id stays used */
-  return hw_fail(w, sc, msg ? msg : "(error object is not a string)");
+  hw_fail(w, sc, msg ? msg : "(error object is not a string)");
+  hw_freeing(w, 1);
+  return 0;
 }
 
 const char *hlua_scriptname(hlua_World *w, hlua_Script s) {
   HScript *sc = hw_script(w, s);
-  return sc ? sc->name : NULL;
+  return sc && !hw_freeing(w, 0) ? sc->name : NULL;
+}
+
+hlua_Script hlua_script(hlua_World *w, const char *name) {
+  HScript *sc = (w && name) ? hw_byname(w, name) : NULL;
+  return sc && !sc->loading && !hw_freeing(w, 0) ? sc->id : 0;
 }
 
 int hlua_unload(hlua_World *w, hlua_Script s) {
   HScript *sc = hw_script(w, s);
+  if (w && hw_freeing(w, 0)) return HLUA_ERROR;
   if (!sc) { if (w) hw_seterr(w, "unknown script", 0); return HLUA_ERROR; }
-  /* its frames are on the C stack (a call into it, or its load): freeing now is a use-after-free */
-  if (sc->running > 0 || sc->loading) { hw_seterr(w, "script is running", 0); return HLUA_ERROR; }
+  if (hs_busy(sc)) {  /* freeing it under its own frames is a use-after-free */ hw_seterr(w, "script is running", 0); return HLUA_ERROR; }
   w->scripts[s - 1] = NULL;
+  w->scriptsgen++;
   hf_unloaded(w, s);
+  w->depth++;  /* close-time finalizer callbacks anchor above the caller's results */
   hw_freescript(sc);
-  return HLUA_OK;
+  w->depth--;
+  return hw_freeing(w, 1) ? HLUA_ERROR : HLUA_OK;
 }
 
 int hlua_policy(hlua_World *w, hlua_Script s, const hlua_Policy *p) {
-  HScript *sc = hw_script(w, s);
+  HScript *sc = w && s == 0 ? w->host : hw_script(w, s);
+  if (w && hw_freeing(w, 0)) return HLUA_ERROR;
   if (!sc || !p) { if (w) hw_seterr(w, "unknown script or no policy", 0); return HLUA_ERROR; }
   sc->policy.memory = p->memory;  /* libs are fixed at load */
+  if (sc == w->host) return HLUA_OK;  /* the host state runs no metered code: memory only */
   sc->policy.steps_per_frame = p->steps_per_frame;
   sc->policy.steps_per_call = p->steps_per_call;
   return HLUA_OK;
@@ -233,20 +298,21 @@ int hlua_policy(hlua_World *w, hlua_Script s, const hlua_Policy *p) {
 
 int hlua_usage(hlua_World *w, hlua_Script s, uint64_t *memory,
                uint64_t *steps_this_frame) {
-  HScript *sc = hw_script(w, s);
+  HScript *sc = w && s == 0 ? w->host : hw_script(w, s);
+  if (w && hw_freeing(w, 0)) return HLUA_ERROR;
   if (!sc) { if (w) hw_seterr(w, "unknown script", 0); return HLUA_ERROR; }
   if (memory) *memory = sc->memused;
-  if (steps_this_frame) *steps_this_frame = sc->steps_frame + sc->pending;
+  if (steps_this_frame) *steps_this_frame = sc == w->host ? 0 : sc->steps_frame + sc->pending;
   return HLUA_OK;
 }
 
 lua_State *hlua_state(hlua_World *w, hlua_Script s) {
   HScript *sc = hw_script(w, s);
-  return sc ? sc->L : NULL;
+  return sc && !hw_freeing(w, 0) ? sc->L : NULL;
 }
 
 void hlua_world_resolver(hlua_World *w, hlua_Resolver f, void *ud) {
-  if (!w) return;
+  if (!w || hw_freeing(w, 0)) return;
   w->resolver = f;
   w->resolver_ud = ud;
 }
@@ -273,15 +339,19 @@ static int hw_remove(lua_State *L) {
 int hlua_remove(hlua_World *w, hlua_Script s, const char *path) {
   HScript *sc = hw_script(w, s);
   lua_State *L;
+  int st;
+  if (w && hw_freeing(w, 0)) return HLUA_ERROR;
   if (!sc || !path) { if (w) hw_seterr(w, "unknown script or no path", 0); return HLUA_ERROR; }
   L = sc->L;
   lua_pushcfunction(L, hw_remove);
   lua_pushlightuserdata(L, (void *)path);
-  if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+  w->depth++;  /* an allocation may run finalizers: their callbacks anchor above the caller's results */
+  st = lua_pcall(L, 1, 0, 0);
+  w->depth--;
+  if (st != LUA_OK) {
     hw_seterr(w, lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "(error object is not a string)", 0);
     lua_pop(L, 1);
-    return HLUA_ERROR;
   }
-  return HLUA_OK;
+  return hw_freeing(w, 1) || st != LUA_OK ? HLUA_ERROR : HLUA_OK;
 }
 

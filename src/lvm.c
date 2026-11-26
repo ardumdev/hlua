@@ -394,27 +394,54 @@ void luaV_finishset (lua_State *L, const TValue *t, TValue *key,
 ** of the strings. Note that segments can compare equal but still
 ** have different lengths.
 */
-static int l_strcmp (const TString *ts1, const TString *ts2) {
+/* hlua: bytes compared per step charged to the count hook */
+#if !defined(LUAI_CMPSTEP)
+#define LUAI_CMPSTEP	64
+#endif
+
+#define CLAMPSTEPS(n)  ((n) > INT_MAX ? INT_MAX : (int)(n))
+
+/*
+** hlua: charges 1 step per segment plus the bytes walked / LUAI_CMPSTEP,
+** through 'lua_countsteps'. Callers run under 'Protect' (the hook may raise).
+*/
+static int l_strcmp (lua_State *L, const TString *ts1, const TString *ts2) {
   size_t rl1;  /* real length */
-  const char *s1 = getlstr(ts1, rl1);
+  const char *s1;
   size_t rl2;
-  const char *s2 = getlstr(ts2, rl2);
+  const char *s2;
+  size_t walked = 0;  /* hlua: bytes consumed so far */
+  int res;
+  if (ts1 == ts2) return 0;  /* hlua: same string, nothing to walk */
+  s1 = getlstr(ts1, rl1);
+  s2 = getlstr(ts2, rl2);
   for (;;) {  /* for each segment */
     int temp = l_strcoll(s1, s2);
-    if (temp != 0)  /* not equal? */
-      return temp;  /* done */
+    lua_countsteps(L, 1);  /* hlua: one step per segment */
+    if (temp != 0) {  /* not equal? */
+      walked += (rl1 < rl2) ? rl1 : rl2;  /* hlua: upper bound of bytes strcoll read */
+      res = temp;  /* done */
+      break;
+    }
     else {  /* strings are equal up to a '\0' */
       size_t zl1 = strlen(s1);  /* index of first '\0' in 's1' */
       size_t zl2 = strlen(s2);  /* index of first '\0' in 's2' */
-      if (zl2 == rl2)  /* 's2' is finished? */
-        return (zl1 == rl1) ? 0 : 1;  /* check 's1' */
-      else if (zl1 == rl1)  /* 's1' is finished? */
-        return -1;  /* 's1' is less than 's2' ('s2' is not finished) */
+      walked += zl1;
+      if (zl2 == rl2) {  /* 's2' is finished? */
+        res = (zl1 == rl1) ? 0 : 1;  /* check 's1' */
+        break;
+      }
+      else if (zl1 == rl1) {  /* 's1' is finished? */
+        res = -1;  /* 's1' is less than 's2' ('s2' is not finished) */
+        break;
+      }
       /* both strings longer than 'zl'; go on comparing after the '\0' */
       zl1++; zl2++;
       s1 += zl1; rl1 -= zl1; s2 += zl2; rl2 -= zl2;
     }
   }
+  lua_countsteps(L, CLAMPSTEPS(walked / LUAI_CMPSTEP));  /* hlua */
+  return res;
 }
 
 
@@ -543,7 +570,7 @@ l_sinline int LEnum (const TValue *l, const TValue *r) {
 static int lessthanothers (lua_State *L, const TValue *l, const TValue *r) {
   lua_assert(!ttisnumber(l) || !ttisnumber(r));
   if (ttisstring(l) && ttisstring(r))  /* both are strings? */
-    return l_strcmp(tsvalue(l), tsvalue(r)) < 0;
+    return l_strcmp(L, tsvalue(l), tsvalue(r)) < 0;
   else
     return luaT_callorderTM(L, l, r, TM_LT);
 }
@@ -565,7 +592,7 @@ int luaV_lessthan (lua_State *L, const TValue *l, const TValue *r) {
 static int lessequalothers (lua_State *L, const TValue *l, const TValue *r) {
   lua_assert(!ttisnumber(l) || !ttisnumber(r));
   if (ttisstring(l) && ttisstring(r))  /* both are strings? */
-    return l_strcmp(tsvalue(l), tsvalue(r)) <= 0;
+    return l_strcmp(L, tsvalue(l), tsvalue(r)) <= 0;
   else
     return luaT_callorderTM(L, l, r, TM_LE);
 }
@@ -626,8 +653,14 @@ int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
       case LUA_VLIGHTUSERDATA: return pvalue(t1) == pvalue(t2);
       case LUA_VSHRSTR:
         return eqshrstr(tsvalue(t1), tsvalue(t2));
-      case LUA_VLNGSTR:
-        return luaS_eqstr(tsvalue(t1), tsvalue(t2));
+      case LUA_VLNGSTR: {
+        /* hlua: charge the memcmp; raw equality (L == NULL) has no hook.
+           The hook may move the stack: read 't1'/'t2' only before it. */
+        TString *s1 = tsvalue(t1), *s2 = tsvalue(t2);
+        if (L != NULL && s1 != s2 && s1->u.lnglen == s2->u.lnglen)
+          lua_countsteps(L, CLAMPSTEPS(s1->u.lnglen / LUAI_CMPSTEP));
+        return luaS_eqstr(s1, s2);
+      }
       case LUA_VUSERDATA: {
         if (uvalue(t1) == uvalue(t2)) return 1;
         else if (L == NULL) return 0;

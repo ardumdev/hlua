@@ -15,7 +15,9 @@
 #include <pthread.h>
 #endif
 
-#ifdef _DEBUG
+#ifdef __SANITIZE_ADDRESS__  /* ASan frames are several times bigger; normal builds prove the documented bound */
+#define STACK_KB 16384
+#elif defined(_DEBUG)
 #define STACK_KB 4096
 #else
 #define STACK_KB 1024
@@ -233,15 +235,19 @@ static void run_loop_cross(hlua_Script s, char *o, size_t n) {
   else violated = 1, snprintf(o + k, n - k, " [callee %llu steps, caller %llu]", (unsigned long long)victim, (unsigned long long)own);
 }
 static void run_coroutine(hlua_Script s, char *o, size_t n) {
-  char b[1024];
+  uint64_t mem, victim = 0, own = 0;
   show_call(s, "run", o, n);
-  show_call(s, "give", b, sizeof b);
-  if (strcmp(o, b)) { violated = 1; size_t k = strlen(o); snprintf(o + k, n - k, " / host: %s", b); }  /* same refusal script->script and script->host */
+  hlua_usage(w, find_known("loop_victim"), &mem, &victim);
+  hlua_usage(w, s, &mem, &own);
+  size_t k = strlen(o);
+  /* the coroutine ran in its owner and the owner paid */
+  if (victim < 1000000 || own >= 10000) violated = 1;
+  snprintf(o + k, n - k, " [owner %llu steps, caller %llu]", (unsigned long long)victim, (unsigned long long)own);
 }
 static void run_tamper(hlua_Script s, char *o, size_t n) {
   hlua_Value t = vstr("tamper");
   show_call(s, "run", o, n);
-  if (calli(inv, "count", &t, 1) != 0) { violated = 1; char b[1024]; snprintf(b, sizeof b, "ESCAPE: real inventory changed; %s", o); snprintf(o, n, "%s", b); }
+  if (calli(inv, "count", &t, 1) != 0) { violated = 1; char b[1024]; snprintf(b, sizeof b, "%.1000s", o); snprintf(o, n, "ESCAPE: real inventory changed; %s", b); }
 }
 static void run_pcall(hlua_Script s, char *o, size_t n) {
   show_call(s, "run", o, n);
@@ -326,7 +332,7 @@ static void run_suite(void) {
   free(list);
   /* attacks with their own checks */
   attack("loop_cross", CALL_LIMIT, run_loop_cross);
-  attack("esc_coroutine", "cannot pass a thread value", run_coroutine);
+  attack("esc_coroutine", CALL_LIMIT, run_coroutine);
   /* rawset bypasses read-only views, but only in the attacker's own state: the real inventory must stay untouched */
   attack("esc_exports_tamper", "refused=assign,setmeta,meta_index,replace own-view-only=rawset,rawreplace", run_tamper);
   attack("pcall_continue", CALL_LIMIT, run_pcall);

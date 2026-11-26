@@ -8,22 +8,41 @@ use std::os::raw::{c_char, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::{Rc, Weak};
 
-/// What a registered closure may return: any `IntoLuaMulti`, or `Result<T, E: Display>` (Err becomes a script error).
+/// What a registered closure may return: any `IntoLuaMulti`, `Yield<T>`, or `Result<T, E: Display>` of either (Err becomes a script error).
 pub trait CallbackReturn {
     fn into_results(self, world: &World) -> std::result::Result<Vec<Value>, String>;
+    /// True: the results are yielded from the calling script coroutine instead of returned.
+    fn yields(&self) -> bool {
+        false
+    }
+}
+
+/// Returned by a closure: yields `T` from the script coroutine that called it; when the host resumes it, the
+/// resume values become the call's results. Outside a coroutine the script gets "attempt to yield from outside a coroutine".
+pub struct Yield<T>(pub T);
+impl<T: IntoLuaMulti> CallbackReturn for Yield<T> {
+    fn into_results(self, world: &World) -> std::result::Result<Vec<Value>, String> {
+        self.0.into_results(world)
+    }
+    fn yields(&self) -> bool {
+        true
+    }
 }
 impl<T: IntoLuaMulti> CallbackReturn for T {
     fn into_results(self, world: &World) -> std::result::Result<Vec<Value>, String> {
         self.into_lua_multi(world).map_err(|e| e.to_string())
     }
 }
-impl<T: IntoLuaMulti, E: Display> CallbackReturn for std::result::Result<T, E> {
+impl<T: CallbackReturn, E: Display> CallbackReturn for std::result::Result<T, E> {
     fn into_results(self, world: &World) -> std::result::Result<Vec<Value>, String> {
         self.map_err(|e| e.to_string())?.into_results(world)
     }
+    fn yields(&self) -> bool {
+        matches!(self, Ok(t) if t.yields())
+    }
 }
 
-type Erased = dyn Fn(&Script, Vec<Value>) -> std::result::Result<Vec<Value>, String>;
+type Erased = dyn Fn(&Script, Vec<Value>) -> std::result::Result<(Vec<Value>, bool), String>; // (results, yield)
 
 pub(crate) struct Registration {
     world: Weak<Inner>, // Weak: the world owns this registration
@@ -40,7 +59,11 @@ impl World {
         let c = crate::cstr(name)?;
         let reg = Box::new(Registration {
             world: Rc::downgrade(&self.0),
-            f: Box::new(move |s, args| f(s, A::from_lua_multi(args, &s.world).map_err(|e| e.to_string())?).into_results(&s.world)),
+            f: Box::new(move |s, args| {
+                let r = f(s, A::from_lua_multi(args, &s.world).map_err(|e| e.to_string())?);
+                let y = r.yields();
+                Ok((r.into_results(&s.world)?, y))
+            }),
         });
         let ud = &*reg as *const Registration as *mut c_void; // the Box's heap address stays put when moved into the map
         // SAFETY: c is NUL-terminated; ud stays valid until hlua can no longer start it (retire()).
@@ -148,6 +171,33 @@ impl Script {
     }
 }
 
+/// Swaps the world's conversion counters for the calling script's own while its callback runs.
+/// Nested callbacks (callback -> Lua -> callback) flush the outer caller's counts to the map first and reload them on exit.
+struct CallerBudget<'a>(&'a World, ffi::hlua_Script, (u32, u64, u64), Option<ffi::hlua_Script>);
+impl<'a> CallerBudget<'a> {
+    fn new(world: &'a World, caller: ffi::hlua_Script) -> Self {
+        let i = &world.0;
+        let saved = i.conv.get();
+        if let Some(p) = i.active.get() {
+            i.callers.borrow_mut().insert(p, (saved.1, saved.2));
+        }
+        let (e, b) = i.callers.borrow().get(&caller).copied().unwrap_or((0, 0));
+        i.conv.set((saved.0, e, b));
+        CallerBudget(world, caller, saved, i.active.replace(Some(caller)))
+    }
+}
+impl Drop for CallerBudget<'_> {
+    fn drop(&mut self) {
+        let i = &self.0 .0;
+        let (_, e, b) = i.conv.get();
+        let mut m = i.callers.borrow_mut();
+        m.insert(self.1, (e, b));
+        let (pe, pb) = self.3.and_then(|p| m.get(&p).copied()).unwrap_or((self.2 .1, self.2 .2));
+        i.conv.set((self.2 .0, pe, pb));
+        i.active.set(self.3);
+    }
+}
+
 unsafe extern "C" fn trampoline(
     ud: *mut c_void,
     w: *mut ffi::hlua_World,
@@ -159,20 +209,22 @@ unsafe extern "C" fn trampoline(
     nout: *mut i32,
 ) -> c_int {
     // Nothing in here may unwind into C: every Rust step runs inside catch_unwind.
-    let r = catch_unwind(AssertUnwindSafe(|| -> std::result::Result<(), String> {
+    let r = catch_unwind(AssertUnwindSafe(|| -> std::result::Result<bool, String> {
         // SAFETY: ud is a live Registration (freed only via retire, never while a call can start).
         let reg = &*(ud as *const Registration);
         let world = World(reg.world.upgrade().ok_or("hlua: world is gone")?);
         // hlua copies a callback's results onto its own stack right after it returns, so earlier ones are free.
+        let _budget = CallerBudget::new(&world, caller);
         let stale = std::mem::take(&mut *world.0.pending.borrow_mut());
         drop(stale);
         let raw = if nargs <= 0 { &[][..] } else { std::slice::from_raw_parts(args, nargs as usize) };
         // SAFETY: args were written by hlua for this world and stay valid until we return.
-        let args: Vec<Value> = raw.iter().map(|a| from_raw(&world, a)).collect();
+        let args: Vec<std::result::Result<Value, _>> = raw.iter().map(|a| from_raw(&world, a)).collect(); // all converted: every ref owned or released
+        let args = args.into_iter().collect::<crate::Result<Vec<Value>>>().map_err(|e| e.to_string())?;
         let n = ffi::hlua_scriptname(w, caller);
         let name = if n.is_null() { String::new() } else { CStr::from_ptr(n).to_string_lossy().into_owned() };
         let script = Script { world: world.clone(), id: caller, name };
-        let mut vals = (reg.f)(&script, args)?;
+        let (mut vals, yields) = (reg.f)(&script, args)?;
         vals.truncate(maxout.max(0) as usize);
         for (i, v) in vals.iter().enumerate() {
             *out.add(i) = to_raw(v);
@@ -180,10 +232,10 @@ unsafe extern "C" fn trampoline(
         *nout = vals.len() as i32;
         // Result strings/refs must outlive this return: hlua copies them after it.
         world.0.pending.borrow_mut().extend(vals);
-        Ok(())
+        Ok(yields)
     }));
     match r {
-        Ok(Ok(())) => 0,
+        Ok(Ok(yields)) => if yields { crate::value::YIELD } else { 0 },
         Ok(Err(msg)) => {
             let c = CString::new(msg.replace('\0', " ")).unwrap_or_default();
             ffi::hlua_seterror(w, c.as_ptr());

@@ -16,15 +16,17 @@ pub enum Value {
     Bytes(Vec<u8>),   // any other Lua string
     Table(Table),
     Function(Function),
+    Coroutine(Coroutine),
 }
 ```
 
 - A Lua integer becomes `Integer`, a Lua float becomes `Number`.
 - A Lua string becomes `String` if it is valid UTF-8, otherwise `Bytes`.
 - `Value` owns its data. String bytes are copied out of Lua when a value is received.
-- `Table` and `Function` hold a reference into the script's world. Dropping the last handle releases the reference.
+- A Lua thread becomes `Coroutine` ([coroutines-and-threads.md](coroutines-and-threads.md)).
+- `Table`, `Function` and `Coroutine` hold a reference into the script's world. Dropping the last handle releases the reference.
 - `Value` is `Debug` but not `Clone`.
-- Converting a `Table` or `Function` from another world into Lua fails with `hlua: value belongs to another world`.
+- Converting a `Table`, `Function` or `Coroutine` from another world into Lua fails with `hlua: value belongs to another world`.
 
 ## Bytes
 
@@ -69,7 +71,7 @@ pub trait FromLuaMulti: Sized {
 | `String` | string | string that is valid UTF-8 | `hlua: string is not valid UTF-8` for a non-UTF-8 string; `hlua: expected string, got <kind>` otherwise |
 | `&str` | string (copied) | not supported (into only) | not applicable |
 | `Bytes` | string (raw bytes) | any string | `hlua: expected string, got <kind>` |
-| `Value` | the value itself | any | refuses a table or function from another world: `hlua: value belongs to another world` |
+| `Value` | the value itself | any | refuses a table, function or coroutine from another world: `hlua: value belongs to another world` |
 | `Option<T>` | `None` becomes nil; `Some(x)` converts `x` | nil becomes `None`; anything else is read as `T` | errors of `T` |
 | `Table`, `&Table` | table (same reference) | table | `hlua: expected table, got <kind>` |
 | `Function`, `&Function` | function (same reference) | function | `hlua: expected function, got <kind>` |
@@ -81,6 +83,7 @@ pub trait FromLuaMulti: Sized {
 
 Integers and floats convert both ways. A float with no fraction is accepted as an integer, and an integer is accepted as a float.
 
+**Test:** `doc_example_rust_values_and_tables_numbers`
 ```rust
 use hlua::{Policy, World};
 
@@ -113,6 +116,7 @@ Output:
 
 Use `String` for text. Use `Bytes` when a string may not be UTF-8. Read as `Value`, a string that is not UTF-8 arrives as `Value::Bytes`.
 
+**Test:** `doc_example_rust_values_and_tables_strings_and_bytes`
 ```rust
 use hlua::{Bytes, Policy, Value, World};
 
@@ -154,6 +158,7 @@ is bytes: true
 
 `Option<T>` maps `None` to nil and nil to `None`.
 
+**Test:** `doc_example_rust_values_and_tables_option`
 ```rust
 use hlua::{Policy, World};
 
@@ -183,6 +188,7 @@ Some(7)
 
 A tuple reads several results. Missing results read as nil, so use `Option` for results that may be absent.
 
+**Test:** `doc_example_rust_values_and_tables_several_results`
 ```rust
 use hlua::{Policy, World};
 
@@ -220,6 +226,7 @@ None None
 
 Each failure is an `Err` with the message from the table. The first four fail while reading the result. The last one fails while converting the argument into Lua.
 
+**Test:** `doc_example_rust_values_and_tables_conversion_failures`
 ```rust
 use hlua::{Policy, World};
 
@@ -289,6 +296,7 @@ impl Table {
 
 Make a table, fill it, read it back and pass it to a script:
 
+**Test:** `doc_example_rust_values_and_tables_table_create`
 ```rust
 use hlua::{Policy, World};
 
@@ -338,6 +346,7 @@ script sees 1 item
 
 `get` and `len` ignore metatables. This table answers 99 for every key inside Lua, but the host sees the raw table:
 
+**Test:** `doc_example_rust_values_and_tables_table_raw`
 ```rust
 use hlua::{Policy, Table, World};
 
@@ -378,6 +387,7 @@ len: 0
 
 A value that cannot convert gives one `Err` item, and the other pairs still arrive:
 
+**Test:** `doc_example_rust_values_and_tables_table_pairs`
 ```rust
 use hlua::{Policy, Table, World};
 
@@ -428,6 +438,7 @@ impl Function {
 
 A script can hand a function to the host, which calls it later:
 
+**Test:** `doc_example_rust_values_and_tables_function`
 ```rust
 use hlua::{Function, Policy, Value, World};
 
@@ -463,12 +474,13 @@ is function: true
 - `Vec<T>` and `&[T]` become a new table with keys `1..n`. `&[T]` only converts into Lua.
 - `Vec<T>` from Lua reads the raw length. A nil inside `1..len` is refused with `hlua: sequence has a hole at index N`, even when `T` is `Option`.
 - `HashMap<K, V>` converts both ways. From Lua it reads every pair.
-- Each element that a `Vec` or `HashMap` reads from Lua counts against a budget, and so do the bytes of its strings. The budget is 1,000,000 elements and 64 MiB of string bytes per outermost host call. The budget is reset each time the host enters the world. Table conversions done inside callbacks triggered by that call share it.
+- Each element that a `Vec` or `HashMap` reads from Lua counts against a budget, and so do the bytes of its strings. The budget is 1,000,000 elements and 64 MiB of string bytes per outermost host call. The budget is reset each time the host enters the world. Table conversions done inside callbacks triggered by that call share it, except that each calling script gets its own count in a callback. `Table::pairs` shares one budget for the whole iteration, and each `Table::get` starts a fresh one.
 - Going over the budget gives `hlua: value too large to convert`.
 - Up to 16 results come back from one call. Results beyond that are dropped by hlua (from `src/value.rs`; not tested).
 
 ### Vec and slices
 
+**Test:** `doc_example_rust_values_and_tables_vec_slices`
 ```rust
 use hlua::{Policy, World};
 
@@ -507,6 +519,7 @@ scores: [10, 20, 30]
 
 ### HashMap
 
+**Test:** `doc_example_rust_values_and_tables_hashmap`
 ```rust
 use std::collections::HashMap;
 use hlua::{Policy, World};
@@ -537,6 +550,7 @@ defense: 3
 
 ### A hole in a sequence
 
+**Test:** `doc_example_rust_values_and_tables_sequence_hole`
 ```rust
 use hlua::{Policy, World};
 
@@ -571,6 +585,7 @@ hlua: sequence has a hole at index 5
 
 ### The element limit
 
+**Test:** `doc_example_rust_values_and_tables_element_limit`
 ```rust
 use hlua::{Policy, World};
 
@@ -600,6 +615,7 @@ hlua: value too large to convert
 
 Implement `IntoLua` and `FromLua` for your own type to pass it to scripts and read it back. This example maps `Vec2` to a table with `x` and `y` fields and round-trips it through a script.
 
+**Test:** `doc_example_rust_values_and_tables_struct_as_table`
 ```rust
 use hlua::{FromLua, IntoLua, Policy, Table, Value, World};
 

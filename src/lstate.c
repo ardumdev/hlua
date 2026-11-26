@@ -327,11 +327,32 @@ TStatus luaE_resetthread (lua_State *L, TStatus status) {
 }
 
 
+/*
+** hlua: 'to' continues the count-hook window of 'from' (same state, same
+** hook), so a thread that stops before its own window ends runs no
+** uncharged instructions; clamped to the window of 'to' (1 when armed).
+*/
+void luaE_carrycount (lua_State *to, lua_State *from) {
+  if (to && from && to != from && G(to) == G(from) && to->hook == from->hook &&
+      from->hookcount > 0)
+    to->hookcount = (from->hookcount < to->basehookcount) ? from->hookcount
+                                                          : to->basehookcount;
+}
+
+
 LUA_API int lua_closethread (lua_State *L, lua_State *from) {
   TStatus status;
   lua_lock(L);
   L->nCcalls = (from) ? getCcalls(from) : 0;
+  if (G(L)->arm) {  /* hlua: before its __close handlers run, in the closer's window */
+    luaE_carrycount(L, from);
+    G(L)->arm(L);
+  }
   status = luaE_resetthread(L, L->status);
+  if (G(L)->arm && from && from != L) {  /* hlua: the closer gets control back */
+    luaE_carrycount(from, L);
+    if (G(from)->arm) G(from)->arm(from);
+  }
   if (L == from)  /* closing itself? */
     luaD_throwbaselevel(L, status);
   lua_unlock(L);
@@ -358,6 +379,8 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud, unsigned seed) {
   g->warnf = NULL;
   g->ud_warn = NULL;
   g->finpause = NULL;
+  g->arm = NULL;
+  g->showids = 0;
   g->seed = seed;
   g->gcstp = GCSTPGC;  /* no GC while building state */
   g->strt.size = g->strt.nuse = 0;

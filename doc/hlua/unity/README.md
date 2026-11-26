@@ -1,8 +1,8 @@
 # hlua for Unity
 
-The `com.hlua` package is the hlua C# API packaged for Unity 6: the same sources as `bindings/dotnet/Hlua`, an assembly definition (`Hlua.Runtime`, unsafe code allowed) and the native library for each platform. This page covers installing the package, where the native library goes, IL2CPP, threading and lifetime rules, the EditMode tests, troubleshooting, and a complete MonoBehaviour example that runs untrusted mods.
+The `com.hlua` package is the hlua C# API packaged for Unity 6: the same sources as `bindings/dotnet/Hlua`, an assembly definition (`Hlua.Runtime`, unsafe code allowed) and the native library for each platform. This page covers installing the package, where the native library goes, IL2CPP, threading and lifetime rules, script coroutines across frames, memory limits, the EditMode tests, troubleshooting, and a complete MonoBehaviour example that runs untrusted mods.
 
-See also: [.NET binding](../dotnet/README.md) for the API, [values and tables](../dotnet/values-and-tables.md), [callbacks](../dotnet/callbacks.md), [sandboxing](../c/sandboxing.md) for policy and limits, and [the embedding model](../../hlua.md).
+See also: [.NET binding](../dotnet/README.md) for the API, [values and tables](../dotnet/values-and-tables.md), [callbacks](../dotnet/callbacks.md), [coroutines and threads](../dotnet/coroutines-and-threads.md), [sandboxing in C#](../dotnet/sandboxing.md) for policy and limits (and the [C version](../c/sandboxing.md) for internals), and [the embedding model](../../hlua.md). For plain Lua with no limits in C#, see [plain Lua in C#](../dotnet/plain-lua.md).
 
 ## What the package contains
 
@@ -60,17 +60,139 @@ The tarball holds the C# sources and the native libraries for Windows x64, Linux
 
 ## Threading and lifecycle
 
-- One `LuaWorld` belongs to the thread that created it. Use it from the main thread. Another thread gets `InvalidOperationException`. A worker thread needs at least 1 MB of stack.
+- One `LuaWorld` belongs to the thread that created it, and so do its scripts, tables, functions and coroutines. Use them from the main thread. Any other thread gets `InvalidOperationException`, `Dispose` included.
+- Do not share a world with Unity Jobs, `Task.Run` or other thread-pool work. The rule is one `LuaWorld` per thread: if you need Lua on a worker, start your own `Thread` (at least 1 MB of stack), create a second world inside it and keep that world there. Worlds share no state, so they need no lock, but data cannot move between them (a table or coroutine from another world fails with `hlua: value belongs to another world`). See [threads](../dotnet/coroutines-and-threads.md#threads).
+- A table, function or coroutine you forget to dispose is released on the main thread at the next `Tick()` after the garbage collector finds it, never from the finalizer thread. Calling `Tick()` every frame is what keeps that prompt.
 - Create the world in `Awake` and dispose it in `OnDestroy`. A disposed world is not reusable.
 - Call `Tick()` once per frame, before your scripts run. It refills every script's `steps_per_frame` (see [the policy](../c/sandboxing.md)) and runs deferred finalizers.
 - An exception thrown by one of your callbacks reaches your code as `LuaException` with the message `callback failed`. The original exception is `InnerException`. Inside the script the error is only "callback failed".
 - `Dispose` inside a callback throws `InvalidOperationException`.
 
+## Events
+
+Scripts loaded with `LuaLibs.Safe` can `subscribe("name", function(e, source) ... end)`; the host fires the event with `LuaWorld.Fire`. Handlers can change the fields you mark writable (`event_set`) or cancel the event (`return false`). Untested sketch; the tested C# examples are in [callbacks](../dotnet/callbacks.md#events-subscribers-can-change-or-cancel).
+
+```csharp
+// in a MonoBehaviour that owns the LuaWorld `world`
+void Hit(string target, long amount)
+{
+    using var e = world.CreateTable();
+    e["target"] = target;
+    e["amount"] = amount;
+    var fired = world.Fire("damage", e, "amount"); // handlers may change "amount"
+    if (!fired.Cancelled) health -= e.Get<long>("amount");
+}
+```
+
+## Script coroutines across frames
+
+A script can wait for the host. The script calls a function you registered, for example `wait(60)`. The delegate returns `LuaYield.With(60)`, which suspends the calling script coroutine, and your code decides when to resume it. Resume from `Update()`, on the main thread, one `Resume` per frame at most. The full API (`LuaCoroutine`, `Resume<T>`, `Status`, `LuaYield`) is on the [C# coroutines page](../dotnet/coroutines-and-threads.md).
+
+The script returns the coroutine from an export, and the host holds it:
+
+```lua
+exports.start = function()
+  return coroutine.create(function()
+    log("hello")
+    wait(60)
+    log("one second later")
+    wait(30)
+    return "done"
+  end)
+end
+```
+
+```csharp
+using System;
+using Hlua;
+using UnityEngine;
+
+public class SceneHost : MonoBehaviour
+{
+    [SerializeField] TextAsset sceneScript;
+    LuaWorld _world;
+    LuaCoroutine _scene;
+    int _wake;
+
+    void Awake()
+    {
+        _world = new LuaWorld();
+        _world.Register("log", (Action<string>)(msg => Debug.Log(msg)));
+
+        // wait(n) suspends the calling coroutine and hands n to whoever resumed it.
+        _world.Register("wait", (Func<long, object>)(n => LuaYield.With(n)));
+
+        var script = _world.Load("scene", sceneScript.text, LuaPolicy.Safe);
+        _scene = script.Call<LuaCoroutine>("start");
+    }
+
+    void Update()
+    {
+        _world.Tick();
+        if (_scene == null || Time.frameCount < _wake) return;
+        try
+        {
+            var r = _scene.Resume();
+            if (r.Finished)
+            {
+                Debug.Log("scene done: " + r.Values[0]);
+                _scene.Dispose();
+                _scene = null;
+            }
+            else _wake = Time.frameCount + (int)(long)r.Values[0]!;
+        }
+        catch (LuaException e)
+        {
+            Debug.LogException(e);
+            _scene.Dispose();
+            _scene = null;
+        }
+    }
+
+    void OnDestroy()
+    {
+        _scene?.Dispose();
+        _world?.Dispose();
+    }
+}
+```
+
+The Console shows `hello` on the first frame, `one second later` 60 frames after that, and `scene done: done` 30 frames after that. This example is not compiled by the doc tests (they cannot run Unity); the same calls are compiled and run in [the C# page](../dotnet/coroutines-and-threads.md).
+
+Rules that matter in a frame loop:
+
+- Every `Resume` is one metered entry into the script that owns the coroutine. Its `StepsPerCall` and `StepsPerFrame` limits apply, and `Tick()` refills the frame budget. A resume that runs out of steps throws `LuaException` and the coroutine is dead afterwards, so check `Status` (`LuaCoroutineStatus.Suspended`) instead of resuming a dead one: it throws `cannot resume dead coroutine`.
+- `wait` outside a coroutine (a script's main chunk, or an export that the host called directly with `Call`) fails with Lua's own `attempt to yield from outside a coroutine`. Start the waiting code inside `coroutine.create`.
+- A coroutine can call another script's function with `scripts.<name>.f()`. If that function waits, the whole coroutine suspends, and the other script keeps answering other calls meanwhile.
+- A coroutine can be passed from one script to another. The receiving script gets a proxy that `coroutine.resume`, `status` and `close` accept.
+- Dispose a `LuaCoroutine` when the scene is over (`Dispose` or `using`). If you unload a mod while the host still holds its coroutine, `Resume` throws `hlua: called function's script was unloaded` and `Status` is `Dead`.
+- Unity's own `StartCoroutine` is a different thing. You can still drive a `LuaCoroutine` from one (`yield return null` between resumes), as long as it runs on the main thread, which it does.
+- IL2CPP: `LuaYield` and `LuaCoroutine` need nothing extra. They are plain managed types, and the delegates you register are called from managed code. Only hlua's own native callbacks carry `MonoPInvokeCallback`.
+
+## Memory limits and the host cap
+
+Each script has its own `Memory` limit in its `LuaPolicy` (see [sandboxing in C#](../dotnet/sandboxing.md)). Two more limits matter in a game:
+
+- Values that cross between states are copied, and one copy may grow its destination by at most twice the source script's `Memory`. A bigger copy fails with `not enough memory` in the copying script or, for a callback argument or call result, in your `Call`.
+- The host state holds every callback argument, every call result and every table, function and coroutine you keep. Cap it with `_world.SetHostMemoryLimit(64UL << 20)` (0, the default, means unlimited). `_world.HostMemoryUsed` reports the bytes now. Going over throws `LuaException` containing `not enough memory`. A good start is the refs your game keeps plus twice the largest script limit. See [the host cap](../c/sandboxing.md#the-host-states-cap) and [`SetHostMemoryLimit`](../dotnet/README.md#sethostmemorylimitulong-bytes-and-hostmemoryused).
+
+## Checking for leaks
+
+`LuaWorld.LiveRefs` counts the tables, functions and coroutines the host holds right now. It goes up when you get one and down when you dispose it. In a test, read it before and after a piece of game code and expect the same number:
+
+```csharp
+ulong before = _world.LiveRefs;
+RunOneFrameOfGameCode();
+Assert.AreEqual(before, _world.LiveRefs);
+```
+
+A number that climbs every frame means a `LuaTable`, `LuaFunction` or `LuaCoroutine` is not being disposed. See [`LiveRefs`](../dotnet/README.md#liverefs).
+
 ## Tests
 
 `tests/unity_hlua` is a Unity project that uses the package. It also depends on `com.unity.test-framework` 1.6.0.
 
-- `Assets/Tests/EditMode/HluaEditModeTests.cs` has four tests: `LoadAndCall`, `RegisterLambda`, `TableForeach` and `ResolverLoadsScript`. Each test creates a world in `SetUp` and disposes it in `TearDown`.
+- `Assets/Tests/EditMode/HluaEditModeTests.cs` has five tests: `LoadAndCall`, `RegisterLambda`, `TableForeach`, `CoroutineResumeAndYieldingDelegate` and `ResolverLoadsScript`. Each test creates a world in `SetUp` and disposes it in `TearDown`.
 - `Assets/HluaSmoke.cs` runs one callback round trip when a player starts, and logs `hlua-unity: ok` or `hlua-unity: FAILED`.
 
 Run the EditMode tests from the command line (replace `Unity` with your Editor executable):
@@ -80,6 +202,8 @@ Unity -batchmode -projectPath tests/unity_hlua -runTests -testPlatform EditMode 
 ```
 
 Or open the project and use Window > General > Test Runner.
+
+`tests/unity_hlua/run-editmode.ps1` (Windows, `-Unity <path to Unity.exe>`) and `run-editmode.sh` (`UNITY=<path to Unity>`) build `unity_package`, run the EditMode tests, print total/passed/failed and exit non-zero on any failure. Do not run them while the Editor has the project open. CI does not run them (no license), and the coroutine test has not been run in the Editor yet.
 
 To build the IL2CPP smoke player for Windows x64, run `Unity -batchmode -projectPath tests/unity_hlua -executeMethod HluaSmokeBuild.Build`. It writes `Build/Smoke/hlua_smoke.exe`.
 
@@ -94,6 +218,11 @@ To build the IL2CPP smoke player for Windows x64, run `Unity -batchmode -project
 | `InvalidOperationException: LuaWorld used from another thread` | Use the world on the thread that created it. |
 | `hlua: step budget exhausted` every frame | `Tick()` is not called each frame, or `StepsPerFrame` is too small. |
 | `hlua: call step limit exceeded` | One call ran past `StepsPerCall`. Fix the loop or raise the limit. |
+| `not enough memory` | A script passed its `Memory` limit, or a copy passed twice the source limit, or the host cap is too low. Raise the limit, send less data, or see [Memory limits and the host cap](#memory-limits-and-the-host-cap). |
+| `attempt to yield from outside a coroutine` | A `LuaYield` delegate (for example `wait`) ran in a main chunk or in a direct `Call`. Start the code inside `coroutine.create` and resume it from `Update`. |
+| `cannot resume dead coroutine` | The coroutine finished, failed or was killed by a step limit. Check `Status` first. |
+| `hlua: value belongs to another world` | A table, function or coroutine was passed into a different `LuaWorld`. Worlds share no data; copy the values. |
+| `LiveRefs` grows every frame | A `LuaTable`, `LuaFunction` or `LuaCoroutine` is never disposed. |
 | `callback failed` | Your C# callback threw. Read `InnerException` of the `LuaException`. |
 | `no export 'update'` every frame | The mod has no `update` export. Add one, or leave the mod out of the list. |
 | `script 'b' already loaded` | A mod reads `scripts.b` while it loads, and `b` is listed after it. List `b` first. |
@@ -152,6 +281,8 @@ public class ModHost : MonoBehaviour
     LuaWorld _world;
     readonly List<LuaScript> _scripts = new List<LuaScript>();
 ```
+
+Mods that should not read each other can be cut off with `LuaLibs.NoImport` or `LuaLibs.NoExport` in `ModPolicy`; see [Restricting exports](../dotnet/exports.md#restricting-exports).
 
 ### The host: Awake
 
@@ -212,14 +343,3 @@ What it does:
 - `Awake` creates the world, registers `log`, sets the resolver so that mods can read each other with `scripts.<name>`, and loads each mod with the same policy: safe libraries, 16 MB, 100 000 steps per frame and 10 000 steps per call. A mod that fails to load is logged and skipped.
 - `Update` calls `Tick()`, then calls `update(dt)` on each mod. A failing mod is logged and the others still run.
 - `OnDestroy` disposes the world, which frees every mod and its callbacks.
-
-## Tests
-
-The EditMode tests are in `tests/unity_hlua/Assets/Tests/EditMode`. Run them all in batchmode (needs a licensed Editor; CI does not run them):
-
-```text
-powershell -File tests/unity_hlua/run-editmode.ps1 [-Unity <path to Unity.exe>]
-UNITY=<path to Unity> tests/unity_hlua/run-editmode.sh
-```
-
-The script builds `unity_package`, runs the tests, prints total/passed/failed and exits non-zero on any failure. Do not run it while the Editor has the project open.

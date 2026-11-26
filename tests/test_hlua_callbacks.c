@@ -561,6 +561,248 @@ static void test_global_register_all_or_nothing(void) {
   CHECK(hlua_unload(w, full) == HLUA_OK);
 }
 
+static void clobber_h(void) {  /* as test_string_lifetime: collect, then reuse any freed 200-byte block */
+  int i;
+  lua_gc(w->H, LUA_GCCOLLECT);
+  lua_checkstack(w->H, 2);
+  lua_newtable(w->H);  /* kept until all are made: the heap may hand out free blocks in random order */
+  for (i = 0; i < 20000; i++) {
+    lua_pushfstring(w->H, "%s%d", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", 10000 + i);  /* 200 bytes */
+    lua_rawseti(w->H, -2, i + 1);
+  }
+  lua_pop(w->H, 1);
+}
+
+static int is_abab(const hlua_Value *v) {
+  return v->type == HLUA_STRING && v->len == 200 && memcmp(v->str, "abab", 4) == 0 && v->str[199] == 'b';
+}
+
+static const char *cbloop = "for i = 1, 4 do ldNop(string.rep('A', 1 << 16)) end";
+static hlua_Script ab_s;
+static const hlua_Policy trusted = {HLUA_LIBS_SAFE | HLUA_LIB_TRUSTED, 0, 0, 0};
+static const char *ldbad = "local mt = {__gc = function() ldNop(('x'):rep(300)) end}\n"
+                           "local keep = {setmetatable({}, mt), setmetatable({}, mt)}\n"
+                           "error('bad mod')";
+
+/* callbacks run by a loading chunk anchor above the host: its last result strings stay valid */
+static void test_load_callbacks_keep_host_results(void) {
+  hlua_Value out[1];
+  int32_t n;
+  ab_s = load("abab", "exports.big = function() return ('ab'):rep(100) end", NULL);
+  CHECK(hlua_register(w, 0, "ldNop", nop, NULL) == HLUA_OK);
+  CHECK(hlua_call(w, ab_s, "big", NULL, 0, out, 1, &n) == HLUA_OK && n == 1);
+  CHECK(load("ldLoop", cbloop, NULL) != 0);
+  clobber_h();
+  CHECK(is_abab(&out[0]));
+  /* a failing chunk is closed with its close-time finalizer callbacks above the host too */
+  CHECK(hlua_call(w, ab_s, "big", NULL, 0, out, 1, &n) == HLUA_OK && n == 1);
+  CHECK(hlua_load(w, "ldBad", ldbad, strlen(ldbad), &trusted) == 0);
+  CHECK(strstr(hlua_lasterror(w), "bad mod") != NULL);
+  clobber_h();
+  CHECK(is_abab(&out[0]));
+}
+
+static int rk_ok = -1;
+
+static int keep_resolver(void *ud, hlua_World *rw, const char *name) {
+  hlua_Value out[1];
+  int32_t n;
+  (void)ud;
+  if (hlua_call(rw, ab_s, "big", NULL, 0, out, 1, &n) != HLUA_OK || n != 1) return HLUA_ERROR;
+  if (!hlua_load(rw, name, cbloop, strlen(cbloop), NULL)) return HLUA_ERROR;
+  clobber_h();
+  rk_ok = is_abab(&out[0]);
+  return HLUA_OK;
+}
+
+static int twice_resolver(void *ud, hlua_World *rw, const char *name) {
+  hlua_Value out[1];
+  int32_t n, i;
+  (void)ud;
+  for (i = 0; i < 2; i++)  /* two calls: the second would drop the host's anchor if they shared its level */
+    if (hlua_call(rw, ab_s, "big", NULL, 0, out, 1, &n) != HLUA_OK) return HLUA_ERROR;
+  return hlua_load(rw, name, "", 0, NULL) ? HLUA_OK : HLUA_ERROR;
+}
+
+/* a finalizer run by hlua_unload is script code at host depth 0: only hx_find's own depth bump
+   keeps the resolver's results above the host's last results */
+static void test_resolver_from_unload_keeps_host_results(void) {
+  static const hlua_Policy trusted = { HLUA_LIBS_ALL, 0, 0, 0 };
+  hlua_Script fin = load("rzFin", "G = setmetatable({}, {__gc = function() local _ = scripts.rzLoaded end})", &trusted);
+  hlua_Value out[1];
+  int32_t n;
+  CHECK(fin != 0);
+  hlua_world_resolver(w, twice_resolver, NULL);
+  CHECK(hlua_call(w, ab_s, "big", NULL, 0, out, 1, &n) == HLUA_OK && n == 1);
+  CHECK(hlua_unload(w, fin) == HLUA_OK);
+  hlua_world_resolver(w, NULL, NULL);
+  CHECK(hw_byname(w, "rzLoaded") != NULL);  /* the finalizer really reached the resolver */
+  clobber_h();
+  CHECK(is_abab(&out[0]));
+}
+
+/* same through the resolver: its own result strings survive the callbacks of the script it loads */
+static void test_resolver_load_callbacks_keep_results(void) {
+  hlua_Script s = load("rkUser", "exports.get = function() return scripts.rkLoaded ~= nil end", NULL);
+  hlua_Value out[1];
+  int32_t n;
+  hlua_world_resolver(w, keep_resolver, NULL);
+  CHECK(hlua_call(w, s, "get", NULL, 0, out, 1, &n) == HLUA_OK && out[0].boolean == 1);
+  hlua_world_resolver(w, NULL, NULL);
+  CHECK(rk_ok == 1);
+  CHECK(hlua_unregister(w, 0, "ldNop") == HLUA_OK);
+}
+
+/* deferred finalizers at tick and close-time ones at unload run callbacks at host depth 0: the host's
+   last result strings survive two of them */
+static void test_finalizers_keep_host_results(void) {
+  static const hlua_Policy p = { HLUA_LIBS_ALL, 0, 100000, 0 };
+  hlua_Value out[1];
+  int32_t n;
+  int c = 0;
+  hlua_Script s;
+  CHECK(hlua_register(w, 0, "fkCount", counter, &c) == HLUA_OK);
+  s = load("fkFin", "local gc = {__gc = function() fkCount() end}\n"
+                    "keep = {setmetatable({}, gc), setmetatable({}, gc)}\n"
+                    "kept = {setmetatable({}, gc), setmetatable({}, gc)}\n"
+                    "exports.drop = function() keep = nil end\n"
+                    "exports.spin = function() while true do end end", &p);
+  CHECK(hlua_call(w, s, "drop", NULL, 0, NULL, 0, &n) == HLUA_OK);
+  CHECK(hlua_call(w, s, "spin", NULL, 0, NULL, 0, &n) == HLUA_ERROR);
+  CHECK(hlua_collect(w, s) == HLUA_OK && c == 0);  /* out of frame budget: deferred to the tick */
+  CHECK(hlua_call(w, ab_s, "big", NULL, 0, out, 1, &n) == HLUA_OK && n == 1);
+  hlua_world_tick(w);
+  CHECK(c == 2);
+  clobber_h();
+  CHECK(is_abab(&out[0]));
+  CHECK(hlua_call(w, ab_s, "big", NULL, 0, out, 1, &n) == HLUA_OK && n == 1);
+  CHECK(hlua_unload(w, s) == HLUA_OK);
+  CHECK(c == 4);
+  clobber_h();
+  CHECK(is_abab(&out[0]));
+  CHECK(hlua_unregister(w, 0, "fkCount") == HLUA_OK);
+}
+
+static int freed_refusals, again_calls;
+#define FREED(call) (freed_refusals += (call) && strcmp(hlua_lasterror(cw), "hlua: world is being freed") == 0)
+CB(free_world) {
+  hlua_Value v[1];
+  int32_t n = 0;
+  (void)ud; (void)args; (void)nargs; (void)maxout;
+  hlua_world_free(cw);  /* the world is in use: freed when the outermost hlua call returns */
+  hlua_world_free(cw);  /* still only once */
+  FREED(hlua_call(cw, caller, "noop", NULL, 0, v, 1, &n) == HLUA_ERROR);
+  FREED(hlua_load(cw, "x", "", 0, NULL) == 0);
+  FREED(hlua_unload(cw, caller) == HLUA_ERROR);
+  FREED(hlua_collect(cw, caller) == HLUA_ERROR);
+  FREED(hlua_table_new(cw) == 0);
+  FREED(hlua_register(cw, 0, "x", free_world, NULL) == HLUA_ERROR);
+  hlua_world_tick(cw);  /* refused: does nothing */
+  out[0] = I(1);
+  *nout = 1;
+  return HLUA_OK;
+}
+
+CB(again) {
+  (void)ud; (void)cw; (void)caller; (void)args; (void)nargs; (void)out; (void)maxout;
+  again_calls++;
+  *nout = 0;
+  return HLUA_OK;
+}
+
+/* freed from a callback (of a call, then of a finalizer under hlua_collect): later calls are refused,
+   no callback runs again, and the outermost call frees the world once (ASan/LSan) and fails */
+static void test_world_free_in_callback(void) {
+  const char *code = "exports.noop = function() end exports.run = function() pcall(freeWorld) pcall(again) return 1 end "
+                     "keep = setmetatable({}, {__gc = function() pcall(freeWorld) again() end}) "
+                     "exports.drop = function() keep = nil end";
+  hlua_Policy p = {HLUA_LIBS_ALL, 0, 0, 0};
+  int via;
+  for (via = 0; via < 2; via++) {
+    hlua_World *fw = hlua_world_new();
+    hlua_Script s;
+    hlua_Value out[1];
+    int32_t n = 0;
+    CHECK(hlua_register(fw, 0, "freeWorld", free_world, NULL) == HLUA_OK);
+    CHECK(hlua_register(fw, 0, "again", again, NULL) == HLUA_OK);
+    s = hlua_load(fw, "fw", code, strlen(code), &p);
+    CHECK(s != 0);
+    freed_refusals = again_calls = 0;
+    if (via) {
+      CHECK(hlua_call(fw, s, "drop", NULL, 0, NULL, 0, &n) == HLUA_OK);
+      CHECK(hlua_collect(fw, s) == HLUA_ERROR);
+    } else CHECK(hlua_call(fw, s, "run", NULL, 0, out, 1, &n) == HLUA_ERROR && n == 0);  /* no results from a freed world */
+    CHECK(freed_refusals == 6 && again_calls == 0);
+    /* fw is gone: no hlua_world_free here */
+  }
+}
+
+/* ---- callbacks that yield (HLUA_YIELD) ---- */
+
+static int64_t waited[4];
+static int nwaited;
+
+CB(wait_cb) {  /* yields n * 10; the resume values become its results */
+  (void)ud; (void)caller; (void)cw; (void)maxout;
+  if (nargs != 1 || args[0].type != HLUA_INTEGER) return HLUA_ERROR;
+  if (nwaited < 4) waited[nwaited++] = args[0].integer;
+  out[0] = I(args[0].integer * 10);
+  *nout = 1;
+  return HLUA_YIELD;
+}
+
+static void test_callback_yields(void) {
+  hlua_Script s = load("yielder", "exports.run = function()\n"
+                                  "  local co = coroutine.create(function() local a = wait(1) local b = wait(2) return a + b end)\n"
+                                  "  local _, y1 = coroutine.resume(co)\n"
+                                  "  local _, y2 = coroutine.resume(co, 100)\n"
+                                  "  local ok, r = coroutine.resume(co, 20)\n"
+                                  "  return y1, y2, ok, r, coroutine.status(co)\n"
+                                  "end", NULL);
+  hlua_Value out[5];
+  int32_t n = 0;
+  nwaited = 0;
+  CHECK(hlua_register(w, s, "wait", wait_cb, NULL) == HLUA_OK);
+  CHECK(hlua_call(w, s, "run", NULL, 0, out, 5, &n) == HLUA_OK && n == 5);
+  CHECK(nwaited == 2 && waited[0] == 1 && waited[1] == 2);
+  CHECK(out[0].type == HLUA_INTEGER && out[0].integer == 10);
+  CHECK(out[1].type == HLUA_INTEGER && out[1].integer == 20);
+  CHECK(out[2].type == HLUA_BOOLEAN && out[2].boolean == 1);
+  CHECK(out[3].type == HLUA_INTEGER && out[3].integer == 120);
+  CHECK(is_str(&out[4], "dead"));
+}
+
+static void test_callback_yield_outside_coroutine(void) {
+  hlua_Script s = load("yieldout", "exports.run = function() return pcall(wait, 1) end", NULL);
+  hlua_Value out[2];
+  int32_t n = 0;
+  uint64_t refs = hlua_liverefs(w);
+  CHECK(hlua_register(w, s, "wait", wait_cb, NULL) == HLUA_OK);
+  CHECK(hlua_call(w, s, "run", NULL, 0, out, 2, &n) == HLUA_OK && n == 2);
+  CHECK(out[0].type == HLUA_BOOLEAN && out[0].boolean == 0);
+  CHECK(out[1].type == HLUA_STRING && strstr(out[1].str, "attempt to yield from outside a coroutine") != NULL);
+  CHECK(hlua_liverefs(w) == refs);
+}
+
+/* A's coroutine -> scripts.yB.f -> callback yields: suspends A's coroutine (plan 89 hops) */
+static void test_callback_yield_across_hop(void) {
+  hlua_Script b = load("yB", "exports.f = function(n) return wait(n) + 1 end", NULL);
+  hlua_Script a = load("yA", "exports.run = function()\n"
+                             "  local co = coroutine.create(scripts.yB.f)\n"
+                             "  local _, y = coroutine.resume(co, 3)\n"
+                             "  local ok, r = coroutine.resume(co, 7)\n"
+                             "  return y, ok, r\n"
+                             "end", NULL);
+  hlua_Value out[3];
+  int32_t n = 0;
+  CHECK(b && a);
+  CHECK(hlua_register(w, b, "wait", wait_cb, NULL) == HLUA_OK);
+  CHECK(hlua_call(w, a, "run", NULL, 0, out, 3, &n) == HLUA_OK && n == 3);
+  CHECK(out[0].type == HLUA_INTEGER && out[0].integer == 30);
+  CHECK(out[1].type == HLUA_BOOLEAN && out[1].boolean == 1);
+  CHECK(out[2].type == HLUA_INTEGER && out[2].integer == 8);
+}
+
 int main(void) {
   w = hlua_world_new();
   MT_RUN(test_safe_read_file);
@@ -584,6 +826,14 @@ int main(void) {
   MT_RUN(test_unregister_self_while_running);
   MT_RUN(test_global_register_all_or_nothing);
   MT_RUN(test_result_strings_copied_before_next_entry);
+  MT_RUN(test_load_callbacks_keep_host_results);
+  MT_RUN(test_resolver_load_callbacks_keep_results);
+  MT_RUN(test_resolver_from_unload_keeps_host_results);
+  MT_RUN(test_finalizers_keep_host_results);
+  MT_RUN(test_world_free_in_callback);
+  MT_RUN(test_callback_yields);
+  MT_RUN(test_callback_yield_outside_coroutine);
+  MT_RUN(test_callback_yield_across_hop);
   hlua_world_free(w);
   return MT_DONE();
 }

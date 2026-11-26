@@ -186,9 +186,13 @@ void luaK_concat (FuncState *fs, int *l1, int l2) {
   else {
     int list = *l1;
     int next;
-    while ((next = getjump(fs, list)) != NO_JUMP)  /* find last element */
+    int walked = 0;  /* hlua */
+    while ((next = getjump(fs, list)) != NO_JUMP) {  /* find last element */
       list = next;
+      walked++;
+    }
     fixjump(fs, list, l2);  /* last element links to 'l2' */
+    if (walked > 0) lua_countsteps(fs->ls->L, walked);  /* hlua: one step per link walked */
   }
 }
 

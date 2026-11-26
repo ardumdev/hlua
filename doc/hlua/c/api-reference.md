@@ -4,14 +4,43 @@ This page documents every constant, type and function of `hlua/hlua.h`: the worl
 
 **See also:** [getting-started.md](getting-started.md) (build and link), [sandboxing.md](sandboxing.md) (what the policy means), [../README.md](../README.md) (index).
 
-Examples assume `#include <stdio.h>`, `<string.h>` and `"hlua.h"`, and show the body of a function such as `main`. Each example creates and frees its own world and prints its result. The text under "Output:" is what it prints.
+Examples show the body of a function. Each example creates and frees its own world and prints its result. The text under "Output:" is what it prints.
+
+### How the examples run
+
+An example marked **Test:** is compiled and run by the test suite. The program is the setup block below, then any callback defined just before the example, then the example inside `docex_example`:
+
+```text
+static void docex_example(void) {
+  <the example>
+}
+
+int main(void) {
+  docex_begin();
+  docex_example();
+  docex_end();
+  return 0;
+}
+```
+
+**Setup:** used by every C example on this page
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include "hlua.h"
+
+/* Nothing to prepare or clean up: each example makes its own world. */
+static void docex_begin(void) {}
+static void docex_end(void) {}
+```
 
 ## Conventions
 
 - **Return codes.** Functions that return `int` return `HLUA_OK` (0) or `HLUA_ERROR` (1). Functions that return a script id return `0` on failure. Functions that return a pointer return `NULL` when there is nothing to return.
 - **Error text.** When an operation fails, hlua stores a message on the world. Read it with `hlua_lasterror`. Only the host sees it, except through callbacks (see callbacks-and-refs.md).
 - **Ownership words.** *Owned by the world* means the pointer is valid until the named event and you must not free it. *Borrowed* means the same, for data inside a value you were given. *Copied* means hlua keeps its own copy.
-- **Threads.** A world is single-threaded. Use it from one thread at a time.
+- **Threads.** A world is single-threaded: use it from one thread at a time. Different worlds may run on different threads at once. See [coroutines-and-threads.md](coroutines-and-threads.md#os-threads).
 - **NULL world.** Most functions accept a `NULL` world and do nothing, or return an error. Each entry says which.
 
 ## Constants
@@ -21,6 +50,8 @@ Examples assume `#include <stdio.h>`, `<string.h>` and `"hlua.h"`, and show the 
 Marks the exported functions. It is `extern` on other platforms. On Windows it is `__declspec(dllexport)` when `HLUA_BUILD_DLL` is defined (building the DLL) and `__declspec(dllimport)` when `HLUA_USE_DLL` is defined (using the DLL). Plain static linking needs neither.
 
 This block only checks that the header defines the macro. In a normal program you never use it directly.
+
+**Test:** `doc_example_c_api_api_macro`
 
 ```c
 #ifdef HLUA_API
@@ -37,9 +68,11 @@ HLUA_API is defined
 
 ### `HLUA_OK`, `HLUA_ERROR`
 
-Return codes. `HLUA_OK` is 0 and `HLUA_ERROR` is 1.
+Return codes. `HLUA_OK` is 0 and `HLUA_ERROR` is 1. A callback may also return `HLUA_YIELD` (2), and `hlua_resume` returns it when a coroutine yields; see [coroutines-and-threads.md](coroutines-and-threads.md).
 
 Print the two return codes. Compare a call with `HLUA_OK` instead of relying on the numbers.
+
+**Test:** `doc_example_c_api_ok_error`
 
 ```c
 printf("HLUA_OK = %d\n", HLUA_OK);
@@ -56,7 +89,7 @@ HLUA_ERROR = 1
 
 ### Library bits: `HLUA_LIB_*`
 
-Bits in `hlua_Policy.libs`. They are read only by `hlua_load`. Values are the same as the `LUA_*LIBK` values in `lualib.h`.
+Bits in `hlua_Policy.libs`. They are read only by `hlua_load`. The values up to `HLUA_LIB_UTF8` are the same as the `LUA_*LIBK` values in `lualib.h`; `HLUA_LIB_EVENTS` is hlua's own.
 
 | Bit | Value | Library |
 |---|---|---|
@@ -70,8 +103,11 @@ Bits in `hlua_Policy.libs`. They are read only by `hlua_load`. Values are the sa
 | `HLUA_LIB_STRING` | `0x080` | string |
 | `HLUA_LIB_TABLE` | `0x100` | table |
 | `HLUA_LIB_UTF8` | `0x200` | utf8 |
+| `HLUA_LIB_EVENTS` | `0x400` | events: the globals `subscribe`, `unsubscribe`, `event_set` and `fire` (see [`hlua_fire`](#hlua_fire)) |
 
 Load a script with only the base and math libraries, and ask the script which libraries it can see.
+
+**Test:** `doc_example_c_api_lib_bits`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -99,12 +135,14 @@ string: 0
 ### `HLUA_LIB_TRUSTED`, `HLUA_LIBS_SAFE`, `HLUA_LIBS_ALL`
 
 - `HLUA_LIB_TRUSTED` (`0x10000`): open the libraries unmodified. Without it the safe wrappers apply, and `PACKAGE`, `DEBUG` and `IO` are never opened, even when their bits are set.
-- `HLUA_LIBS_SAFE` (`0x3E5`): base, coroutine, math, os, string, table and utf8, with the safe wrappers.
-- `HLUA_LIBS_ALL` (`0x103FF`): every library, with `HLUA_LIB_TRUSTED`.
+- `HLUA_LIBS_SAFE` (`0x7E5`): base, coroutine, math, os, string, table, utf8 and events, with the safe wrappers.
+- `HLUA_LIBS_ALL` (`0x107FF`): every library, with `HLUA_LIB_TRUSTED`.
 
 The safe wrappers, and what they remove, are described in [sandboxing.md](sandboxing.md).
 
 Print the two masks, then load the same check script with each and see that only the trusted one has `io`.
+
+**Test:** `doc_example_c_api_lib_sets`
 
 ```c
 printf("SAFE = 0x%X\n", HLUA_LIBS_SAFE);
@@ -130,18 +168,31 @@ hlua_world_free(w);
 Output:
 
 ```text
-SAFE = 0x3E5
-ALL = 0x103FF
+SAFE = 0x7E5
+ALL = 0x107FF
 io in the safe script: 0
 io in the trusted script: 1
 ```
 
+### `HLUA_NOEXPORT`, `HLUA_NOIMPORT`
+
+Two more bits in `hlua_Policy.libs`, fixed at load like the library bits. Neither is in `HLUA_LIBS_SAFE` or `HLUA_LIBS_ALL`; both are opt-in.
+
+| Bit | Value | Effect |
+|---|---|---|
+| `HLUA_NOEXPORT` | `0x20000` | Other scripts cannot read this script's exports through `scripts.<name>.<key>`. `hlua_call` from the host still works. |
+| `HLUA_NOIMPORT` | `0x40000` | This script cannot read `scripts.<other>`, so it never triggers the resolver. `scripts.<own name>` and its own exports still work. |
+
+The script-side `trustedonly` table restricts single export keys; see [exports-and-resolver.md](exports-and-resolver.md#restricting-exports).
+
 
 ### Value types: `HLUA_NIL` to `HLUA_FUNCTION`
 
-The `type` field of `hlua_Value`: `HLUA_NIL` (0), `HLUA_BOOLEAN` (1), `HLUA_INTEGER` (2), `HLUA_NUMBER` (3), `HLUA_STRING` (4), `HLUA_TABLE` (5), `HLUA_FUNCTION` (6).
+The `type` field of `hlua_Value`: `HLUA_NIL` (0), `HLUA_BOOLEAN` (1), `HLUA_INTEGER` (2), `HLUA_NUMBER` (3), `HLUA_STRING` (4), `HLUA_TABLE` (5), `HLUA_FUNCTION` (6), `HLUA_THREAD` (7, a script coroutine: see [`hlua_resume`](#hlua_resume)).
 
 Build an integer, a number and a string value. Each type uses its own field.
+
+**Test:** `doc_example_c_api_value_types`
 
 ```c
 hlua_Value hp = { .type = HLUA_INTEGER, .integer = 42 };
@@ -164,6 +215,15 @@ HLUA_NIL=0 HLUA_FUNCTION=6
 ```
 
 
+## Values at the boundary
+
+These cases are pinned by `tests/test_hlua_values.c`.
+
+- Numbers keep their kind. A float stays a float even when it is whole (`3.0` is `HLUA_NUMBER`) and `2^63` stays a float; `INT64_MIN` and `INT64_MAX` stay integers. NaN, infinity and `-0.0` arrive unchanged.
+- A call returns at most `maxout` results. A script that returns 17 values with `maxout` 16 gives the first 16 and `*nout` is 16.
+- A callback that sets `*nout` above 16 raises `hlua: callback returned 17 results` in the script.
+- A table with 100 000 entries copies whole, to the host and between scripts, and its steps are charged to the script that copies it. Shared and cyclic tables keep their sharing and cycles inside one copy. Strings may hold any bytes, including NUL.
+
 ## Types
 
 ### `hlua_World`
@@ -176,13 +236,13 @@ Opaque. Create with `hlua_world_new` and free with `hlua_world_free`. It owns ev
 
 ### `hlua_Ref`
 
-`uint32_t` handle to a table or function held by the world. `0` means none. Refs are described in callbacks-and-refs.md.
+`uint64_t` handle to a table, function or coroutine held by the world. `0` means none. The high 32 bits name the world that made it, the low 32 bits its slot. Refs are described in callbacks-and-refs.md.
 
 ### `hlua_Policy`
 
 ```c
 typedef struct hlua_Policy {
-  uint32_t libs;             /* HLUA_LIB_* bits; used only by hlua_load */
+  uint32_t libs;             /* HLUA_LIB_*, HLUA_NOEXPORT, HLUA_NOIMPORT bits; used only by hlua_load */
   uint64_t memory;           /* max bytes the script's state may hold; 0 = unlimited */
   uint64_t steps_per_frame;  /* VM steps per frame (refilled by hlua_world_tick); 0 = unlimited */
   uint64_t steps_per_call;   /* VM steps per entry into the script; 0 = unlimited */
@@ -192,6 +252,8 @@ typedef struct hlua_Policy {
 Fields are plain values, copied by `hlua_load` and `hlua_policy`. The limits themselves are explained in [sandboxing.md](sandboxing.md).
 
 Fill the policy with the libraries and limits you want, then pass it to `hlua_load`.
+
+**Test:** `doc_example_c_api_policy_struct`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -223,11 +285,13 @@ A value passed to or from a script. The `type` field says which other field is u
 | `HLUA_INTEGER` | `integer` |
 | `HLUA_NUMBER` | `number` |
 | `HLUA_STRING` | `str` and `len` |
-| `HLUA_TABLE`, `HLUA_FUNCTION` | `ref` |
+| `HLUA_TABLE`, `HLUA_FUNCTION`, `HLUA_THREAD` | `ref` |
 
-`str` is **borrowed**. It points into a Lua string held by the world. It stays valid until the next `hlua_call`, `hlua_callref`, `hlua_table_get` or `hlua_table_next` at the same nesting level. Inside a callback, argument strings stay valid until the callback returns. Copy the bytes if you need them longer. A string you pass in is copied by hlua.
+`str` is **borrowed**. It points into a Lua string held by the world. It stays valid until the next `hlua_call`, `hlua_callref`, `hlua_table_get` or `hlua_table_next` at the same nesting level. Calls that run script code but return no values (`hlua_load`, `hlua_unload`, `hlua_collect`, `hlua_world_tick`, `hlua_remove`, `hlua_register`, `hlua_unregister`) keep it valid, including the callbacks their finalizers run. Inside a callback, argument strings stay valid until the callback returns. Copy the bytes if you need them longer. A string you pass in is copied by hlua.
 
 A string result points into memory the world owns, so copy it before the next call. This script returns an enemy name.
+
+**Test:** `doc_example_c_api_value_struct`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -266,6 +330,8 @@ typedef int (*hlua_Callback)(void *ud, hlua_World *w, hlua_Script caller,
 
 The full contract (argument and result limits, refs, and lifetime) is in callbacks-and-refs.md.
 
+A callback can also return `HLUA_YIELD` (2). Its `out` values are copied into the script like results, and then the script's running coroutine yields them. When the coroutine is resumed, the resume values become the callback's results in the script. If the script is not in a coroutine that can yield, it gets the error `attempt to yield from outside a coroutine`. Result refs stay the game's in both cases.
+
 A callback that adds one to its integer argument. It refuses anything else by returning `HLUA_ERROR`.
 
 ```c
@@ -283,6 +349,8 @@ static int add_one(void *ud, hlua_World *w, hlua_Script caller,
 ```
 
 Register it under the name `addOne` and call it from a script.
+
+**Test:** `doc_example_c_api_callback_type`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -329,6 +397,8 @@ static int log_and_deny(void *ud, hlua_World *w, const char *name) {
 
 Install it, then load a script that reads `scripts.missing`.
 
+**Test:** `doc_example_c_api_resolver_type`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
@@ -361,6 +431,8 @@ Creates an empty world with no scripts. Returns `NULL` when memory is not availa
 
 Create a world and check the result.
 
+**Test:** `doc_example_c_api_world_new`
+
 ```c
 hlua_World *w = hlua_world_new();
 if (w == NULL) {
@@ -385,9 +457,11 @@ world created
 void hlua_world_free(hlua_World *w);
 ```
 
-Closes every script in the world, then frees the world. Finalizers of the closing scripts run with a fresh budget each. `NULL` is a no-op. After the call, `w` and all its scripts and refs are invalid.
+Closes every script in the world, then frees the world. Finalizers of the closing scripts run with a fresh budget each. `NULL` is a no-op. Called from inside a callback or the resolver (including one run by a finalizer at tick, unload or collect), the world is still in use, so the free is deferred: the world is marked, every later `hlua_*` call on it fails with `hlua: world is being freed` (only `hlua_lasterror`, `hlua_seterror`, `hlua_release` and `hlua_world_free` still work), no callback or resolver is called again (a script calling one gets that error), and the world is freed when the outermost `hlua_*` call returns. That call then returns its failure value (`HLUA_ERROR`, `0`, or no results), and `w` is already gone: do not free it again. After the call, `w` and all its scripts and refs are invalid.
 
 Freeing the world also closes its scripts. Freeing `NULL` is allowed.
+
+**Test:** `doc_example_c_api_world_free`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -420,6 +494,8 @@ void hlua_world_tick(hlua_World *w);
 Call once per frame. For each script it resets `steps_per_frame` and clears the "exhausted" state, so calls work again. For scripts that are not running, it also resets `steps_per_call`, and runs the finalizers that were deferred while the script was out of budget. Then it releases refs of proxies the scripts have dropped. `NULL` is a no-op.
 
 A script that spends its whole frame budget keeps failing until the next tick. Here the budget is 1000 steps per frame.
+
+**Test:** `doc_example_c_api_world_tick`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -482,6 +558,8 @@ static int load_items(void *ud, hlua_World *w, const char *name) {
 
 A script reads `scripts.items`, which the resolver loads on first use.
 
+**Test:** `doc_example_c_api_world_resolver_1`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
@@ -505,12 +583,23 @@ Output:
 sword damage = 12
 ```
 
+A resolver that refuses every name.
+
+```c
+static int refuse_all(void *ud, hlua_World *w, const char *name) {
+  (void)ud; (void)w; (void)name;
+  return HLUA_ERROR;
+}
+```
+
 A name the resolver refuses fails the load. The script sees only a generic text. Passing `NULL` turns the resolver off, and then the error changes.
+
+**Test:** `doc_example_c_api_world_resolver_2`
 
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
-hlua_world_resolver(w, load_items, NULL);
+hlua_world_resolver(w, refuse_all, NULL);
 
 const char *code = "x = scripts.missing.value";
 hlua_load(w, "a", code, strlen(code), &p);
@@ -540,6 +629,8 @@ const char *hlua_lasterror(hlua_World *w);
 Returns the text of the last error recorded on the world, or an empty string if there is none, or if `w` is `NULL`. The pointer is **owned by the world**. It stays valid until the next error is recorded on that world (by any failing `hlua_*` call or by `hlua_seterror`), or until the world is freed. Copy it to keep it. Most successful calls leave the text as it was, but a call that runs a host callback or the resolver resets it to an empty string. Read it right after the call that failed.
 
 Read the text right after a failed call. A world with no error gives an empty string.
+
+**Test:** `doc_example_c_api_lasterror`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -587,6 +678,8 @@ static int deny_trade(void *ud, hlua_World *w, hlua_Script caller,
 }
 ```
 
+**Test:** `doc_example_c_api_seterror`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
@@ -624,7 +717,7 @@ hlua_Script hlua_load(hlua_World *w, const char *name, const char *code,
 
 Loads and runs a script. The script gets a fresh state with the libraries and limits from `p`. The chunk runs during the load, so a script's top-level code runs now. Returns the script id, or `0` on failure, with the reason in `hlua_lasterror`.
 
-- `name` must not be empty and must be unique in the world. It is the name `scripts.<name>` uses.
+- `name` must not be empty, must not be `host` (reserved: handlers see it as the source of host-fired events) and must be unique in the world. It is the name `scripts.<name>` uses.
 - `code` is text only. Binary chunks are refused. `code` may be `NULL` only with `len == 0`.
 - `p == NULL` means `{HLUA_LIBS_SAFE, 0, 0, 0}`: safe libraries, no limits.
 - `libs` is applied here only. The trusted flag is described under the constants.
@@ -632,9 +725,11 @@ Loads and runs a script. The script gets a fresh state with the libraries and li
 - Every script gets an `exports` table before its code runs.
 - `w == NULL` returns 0 and records no error.
 
-Errors (examples of the text): `script name must not be empty`, `no code`, `script 'x' already loaded`, `not enough memory`, and compile or runtime errors such as `name:1: ...`. A failed load frees its state and leaves no script behind.
+Errors (examples of the text): `script name must not be empty`, `script name 'host' is reserved`, `no code`, `script 'x' already loaded`, `not enough memory`, and compile or runtime errors such as `name:1: ...`. A failed load frees its state and leaves no script behind.
 
 Load a script and keep the id. A duplicate name and a syntax error both return `0`, with the reason in `hlua_lasterror`.
+
+**Test:** `doc_example_c_api_load_1`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -664,6 +759,8 @@ syntax: broken:1: unexpected symbol near '='
 
 Ids are never reused, and a `NULL` world returns `0` without recording an error.
 
+**Test:** `doc_example_c_api_load_2`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Script a = hlua_load(w, "first", "", 0, NULL);
@@ -689,9 +786,11 @@ NULL world: 0
 int hlua_unload(hlua_World *w, hlua_Script s);
 ```
 
-Unloads a script and frees its state. Returns `HLUA_OK`, or `HLUA_ERROR` for an unknown or already unloaded id, or while the script is running or still loading (`script is running`). The name becomes free again. The id is never reused. Callbacks registered for that script stop being called (see callbacks-and-refs.md). Afterwards `hlua_state` and `hlua_scriptname` return `NULL`.
+Unloads a script and frees its state. Returns `HLUA_OK`, or `HLUA_ERROR` for an unknown or already unloaded id, or while the script is running, still loading, or running one of its `__gc` finalizers, or while a value is still being copied out of it into another script (a proxy call's results, a `scripts.<name>.<key>` read) (`script is running`). So a callback called by a finalizer cannot unload the script that runs it, nor any other script whose finalizer is on the stack. The name becomes free again. The id is never reused. Callbacks registered for that script stop being called (see callbacks-and-refs.md). Afterwards `hlua_state` and `hlua_scriptname` return `NULL`.
 
 Unload a script. Its id stops working, and its name can be used again with a new id.
+
+**Test:** `doc_example_c_api_unload`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -726,6 +825,8 @@ Returns the name of a loaded or still-loading script, for example a callback's `
 
 Look up a script name by id. After the script is unloaded the answer is `NULL`.
 
+**Test:** `doc_example_c_api_scriptname`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
@@ -747,15 +848,46 @@ after unload: NULL
 ```
 
 
+### `hlua_script`
+
+```c
+hlua_Script hlua_script(hlua_World *w, const char *name);
+```
+
+Returns the id of the loaded script called `name`, or `0` when none is loaded or `w` or `name` is `NULL`. It never calls the resolver and never loads anything. A script whose chunk is still running (it is loading, for example inside a resolver) gives `0`, so the host cannot call into a half-loaded script. After an unload and a reload the name gives the new id.
+
+Find a script by name instead of keeping its id.
+
+**Test:** `doc_example_c_api_script`
+
+```c
+hlua_World *w = hlua_world_new();
+hlua_Script s = hlua_load(w, "enemy", "", 0, NULL);
+printf("found: %s\n", hlua_script(w, "enemy") == s ? "yes" : "no");
+printf("missing: %u\n", (unsigned)hlua_script(w, "boss"));
+
+hlua_world_free(w);
+```
+
+Output:
+
+```text
+found: yes
+missing: 0
+```
+
+
 ### `hlua_policy`
 
 ```c
 int hlua_policy(hlua_World *w, hlua_Script s, const hlua_Policy *p);
 ```
 
-Changes a script's memory and step limits. Takes effect from the next allocation or step. `p->libs` is ignored: libraries are fixed at load. Returns `HLUA_OK`, or `HLUA_ERROR` for an unknown id or `p == NULL`. Scripts cannot call this.
+Changes a script's memory and step limits. Takes effect from the next allocation or step. `p->libs` is ignored: libraries are fixed at load. With `s == 0` it caps the host state: only `p->memory` is used (0 = no cap, the default); when the host state hits it, the running `hlua_*` call fails with `not enough memory`. See [sandboxing.md](sandboxing.md#the-host-states-cap). Returns `HLUA_OK`, or `HLUA_ERROR` for an unknown id or `p == NULL`. Scripts cannot call this.
 
 Tighten the step limit of a running script. This script has no limit at first, so a long loop works. After `hlua_policy` and a tick, the same loop fails.
+
+**Test:** `doc_example_c_api_policy`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -805,6 +937,8 @@ Removes a field from a script's globals: one function such as `"os.time"` or `"p
 
 Remove `string.rep` from a script and ask the script whether it is still there.
 
+**Test:** `doc_example_c_api_remove_1`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
@@ -832,6 +966,8 @@ after: 0
 
 A path through something that is not a table is an error.
 
+**Test:** `doc_example_c_api_remove_2`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
@@ -850,6 +986,8 @@ error: not a table: nope
 ```
 
 Remove one function, then the whole library it belongs to.
+
+**Test:** `doc_example_c_api_remove_3`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -890,9 +1028,11 @@ int hlua_usage(hlua_World *w, hlua_Script s, uint64_t *memory,
                 uint64_t *steps_this_frame);
 ```
 
-Reports a script's use. `*memory` is the bytes its state holds now. `*steps_this_frame` is the steps used since the last tick, plus allocation charge not yet counted. Either output pointer may be `NULL`. Returns `HLUA_ERROR` for an unknown id.
+Reports a script's use. `*memory` is the bytes its state holds now. `*steps_this_frame` is the steps used since the last tick, plus allocation charge not yet counted. Either output pointer may be `NULL`. With `s == 0` it reports the host state: its bytes, and 0 steps. Returns `HLUA_ERROR` for an unknown id.
 
 Read the memory a script holds and the steps it used this frame. The numbers depend on the build, so the example prints only comparisons.
+
+**Test:** `doc_example_c_api_usage`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -923,6 +1063,43 @@ unknown id: error
 ```
 
 
+### `hlua_collect`
+
+```c
+int hlua_collect(hlua_World *w, hlua_Script s);
+```
+
+Runs a full garbage collection in script `s`, so `hlua_usage` then reports only live memory. Finalizers (`__gc`) that become due run under the script's step limits, as at `hlua_world_tick`: an endless one is stopped, and one due while the script is out of frame budget waits for the next tick. Returns `HLUA_OK`, or `HLUA_ERROR` with `unknown script` for an unknown or unloaded id (or a `NULL` world), or `script is running` while a call, callback or `__gc` finalizer of `s` is on the stack (checked before any budget is touched, so a finalizer cannot refresh its own call budget this way). From inside a callback you may collect any other script.
+
+Drop a big table, then measure again.
+
+**Test:** `doc_example_c_api_collect`
+
+```c
+hlua_World *w = hlua_world_new();
+const char *code = "big = {} for i = 1, 100000 do big[i] = i end "
+                   "exports.drop = function() big = nil end";
+hlua_Script s = hlua_load(w, "enemy", code, strlen(code), NULL);
+int32_t nout = 0;
+uint64_t before = 0, after = 0;
+hlua_call(w, s, "drop", NULL, 0, NULL, 0, &nout);
+hlua_usage(w, s, &before, NULL);
+hlua_collect(w, s);
+hlua_usage(w, s, &after, NULL);
+printf("memory went down: %s\n", after < before ? "yes" : "no");
+printf("unknown id: %s\n", hlua_collect(w, 999) == HLUA_ERROR ? hlua_lasterror(w) : "ok");
+
+hlua_world_free(w);
+```
+
+Output:
+
+```text
+memory went down: yes
+unknown id: unknown script
+```
+
+
 ### `hlua_state`
 
 ```c
@@ -932,6 +1109,8 @@ lua_State *hlua_state(hlua_World *w, hlua_Script s);
 Returns the raw `lua_State` of a script, or `NULL` for an unknown or unloaded id or a `NULL` world. The state is **owned by the world**, valid until the script is unloaded or the world is freed. This is an escape hatch for game code you control: it skips every rule in this reference, including the limits and the ref rules.
 
 Use the raw Lua state to read a global the script set. Only do this in game code you control.
+
+**Test:** `doc_example_c_api_state`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -960,6 +1139,8 @@ id 0: NULL
 ## Worked example
 
 A complete program: a world with a resolver that refuses all loads, one loaded script, a removed global, a usage read, a failed load, and a clean shutdown.
+
+**Test:** `doc_example_c_api_worked_example`
 
 ```c
 #include <stdio.h>
@@ -1020,7 +1201,7 @@ Calls into a script, or into a function value the game holds. Arguments and resu
 Rules for every call on this page:
 
 - A string result is valid until the next `hlua_call`, `hlua_callref`, `hlua_table_get` or `hlua_table_next` at the same nesting level. Copy it to keep it.
-- Every table or function value you receive is a new ref. Release each one once.
+- Every table, function or coroutine value you receive is a new ref. Release each one when done (see [`hlua_release`](#hlua_release); a second release does nothing).
 - Refs you pass in stay yours.
 
 ### `hlua_call`
@@ -1035,9 +1216,11 @@ Calls `exports[exportname]` in script `s`. The export is read raw from the scrip
 
 There is no fixed cap on `nargs`; the Lua stack is the limit. `HLUA_MAXARGS` (32) applies to callback arguments only, see [Callbacks](#callbacks).
 
-Returns `HLUA_OK` or `HLUA_ERROR`. On error, `hlua_lasterror(w)` gives the text: `unknown script`, `no export name`, `no export 'x'`, `export 'x' is not a function`, `invalid arguments` (negative `nargs` or `maxout`, `NULL` args with `nargs > 0`, or `NULL` out with `maxout > 0`), or the error the script raised, which may start with a position such as `e:2: boom`. A value that cannot cross into the host, such as a thread, fails the call with `hlua: cannot pass a thread value`. Tables are copied when they cross, so a thread nested inside a returned table fails the call the same way.
+Returns `HLUA_OK` or `HLUA_ERROR`. On error, `hlua_lasterror(w)` gives the text: `unknown script`, `no export name`, `no export 'x'`, `export 'x' is not a function`, `invalid arguments` (negative `nargs` or `maxout`, `NULL` args with `nargs > 0`, or `NULL` out with `maxout > 0`), or the error the script raised, which may start with a position such as `e:2: boom`. A value that cannot cross into the host fails the call, for example `hlua: table nesting too deep`. A coroutine crosses as an `HLUA_THREAD` ref (see [`hlua_resume`](#hlua_resume)).
 
 Call an export with two integer arguments and read one integer result.
+
+**Test:** `doc_example_c_api_call_1`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1065,6 +1248,8 @@ damage = 42 (1 result)
 
 A function can return several values. Results past `maxout` are dropped without an error, and `nout` says how many were written.
 
+**Test:** `doc_example_c_api_call_2`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
@@ -1090,6 +1275,8 @@ hp = 100, mana = 25
 
 A string is passed with its length, so it may contain a NUL byte. The length is what counts.
 
+**Test:** `doc_example_c_api_call_3`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
@@ -1111,13 +1298,14 @@ Output:
 returned 3 bytes, Lua length 3
 ```
 
-A missing export, an error raised by the script, and a value that cannot cross into the host each return `HLUA_ERROR`. `nout` is 0 after an error.
+A missing export and an error raised by the script each return `HLUA_ERROR`. `nout` is 0 after an error.
+
+**Test:** `doc_example_c_api_call_4`
 
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Policy p = { HLUA_LIBS_SAFE, 0, 0, 0 };
-const char *code = "exports.crash = function() error('out of mana') end\n"
-                   "exports.thread = function() return coroutine.create(print) end";
+const char *code = "exports.crash = function() error('out of mana') end";
 hlua_Script s = hlua_load(w, "mage", code, strlen(code), &p);
 
 hlua_Value out[1];
@@ -1126,8 +1314,6 @@ if (hlua_call(w, s, "nope", NULL, 0, out, 1, &nout) == HLUA_ERROR)
   printf("missing: %s (nout=%d)\n", hlua_lasterror(w), (int)nout);
 if (hlua_call(w, s, "crash", NULL, 0, out, 1, &nout) == HLUA_ERROR)
   printf("raised: %s\n", hlua_lasterror(w));
-if (hlua_call(w, s, "thread", NULL, 0, out, 1, &nout) == HLUA_ERROR)
-  printf("thread: %s\n", hlua_lasterror(w));
 
 hlua_world_free(w);
 ```
@@ -1137,7 +1323,6 @@ Output:
 ```text
 missing: no export 'nope' (nout=0)
 raised: mage:1: out of mana
-thread: hlua: cannot pass a thread value
 ```
 
 
@@ -1152,6 +1337,8 @@ int hlua_callref(hlua_World *w, hlua_Ref fn,
 Calls a function value the game holds: a ref from a `HLUA_FUNCTION` result or argument. Arguments, results and errors work as in `hlua_call`. The function runs in the script that owns it, and that script's step and memory limits apply. Passing `0`, or a ref that is not a function, returns `HLUA_ERROR` with `hlua: not a function` as the last error. The ref stays yours after the call; release it when you are done.
 
 An export returns a function. Keep its ref and call it later with `hlua_callref`.
+
+**Test:** `doc_example_c_api_callref_1`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1182,6 +1369,8 @@ add(10) = 15
 ```
 
 The function runs under the step budget of the script that owns it.
+
+**Test:** `doc_example_c_api_callref_2`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1216,6 +1405,8 @@ error: hlua: step budget exhausted
 
 Ref `0`, or a ref that is not a function, is an error.
 
+**Test:** `doc_example_c_api_callref_3`
+
 ```c
 hlua_World *w = hlua_world_new();
 int32_t nout = 0;
@@ -1232,10 +1423,86 @@ Output:
 error: hlua: not a function
 ```
 
+### `hlua_resume`
+
+```c
+int hlua_resume(hlua_World *w, hlua_Ref co, const hlua_Value *args, int32_t nargs,
+                hlua_Value *out, int32_t maxout, int32_t *nout);
+```
+
+Resumes a coroutine the game holds: a ref from an `HLUA_THREAD` result, argument or table value. Hosts get coroutines from scripts (for example an export that returns `coroutine.create(f)`); there is no host-side create. The coroutine runs in the script that owns it, as one metered entry into that script, like a `coroutine.resume` from another script: the owner's per-call and per-frame step limits and its memory limit apply. Arguments are passed as in `hlua_call` and become the values of the pending `coroutine.yield` (or the function's arguments on the first resume).
+
+- `HLUA_YIELD` (2): the coroutine yielded; `out` holds the yielded values.
+- `HLUA_OK`: the coroutine finished; `out` holds its return values.
+- `HLUA_ERROR`: the coroutine raised an error, was killed by its owner's limits, or could not be resumed: Lua's own texts `cannot resume dead coroutine` and `cannot resume non-suspended coroutine` (it is running the callback that calls `hlua_resume`, or it resumed another coroutine), `hlua: called function's script was unloaded`, `hlua: not a thread`, `hlua: value belongs to another world`, `hlua: invalid or released reference`.
+
+Results follow `hlua_call`'s rules: at most `maxout`, strings borrowed until the next call at this level, table/function/thread results are new refs. A coroutine waiting in a host callback that returned `HLUA_YIELD` is resumed the same way, for example on a later frame. The ref stays yours; release it when you are done. Passing it back into a script gives the owner the original coroutine and other scripts a proxy.
+
+### `hlua_costatus`
+
+```c
+int hlua_costatus(hlua_World *w, hlua_Ref co);
+```
+
+Status of a coroutine ref without running any script code: `HLUA_CO_SUSPENDED` (0), `HLUA_CO_RUNNING` (1, it is running the callback in progress), `HLUA_CO_NORMAL` (2, it resumed another coroutine that is running), `HLUA_CO_DEAD` (3, finished or failed). A coroutine whose script was unloaded is dead. Returns -1 for a bad ref (`hlua_lasterror` says why, with the texts of `hlua_resume`).
+
+
+### `hlua_fire`
+
+```c
+int hlua_fire(hlua_World *w, const char *event, hlua_Ref fields, const char *const *writable,
+              int32_t nwritable, int32_t *cancelled, int32_t *failed);
+```
+
+Fires the event `event` (1 to 64 bytes) at the scripts that subscribed with the script global `subscribe(event, handler)` (scripts loaded with `HLUA_LIB_EVENTS`). Handlers run in script load order, then in subscription order, each as `handler(e, "host")` in the subscriber's own state and under its own budget.
+
+- `fields`: a table ref of this world (`0` = no fields). Each handler gets `e`, a fresh copy. After the call the table holds the final values.
+- `writable`, `nwritable`: the field names handlers may change with `event_set(key, value)`. Any other field raises `hlua: event field '<key>' is read-only`. `NULL` and `0` make every field read-only.
+- `*cancelled`: set to 1 when a handler returned exactly `false`; later handlers do not run. `*failed`: the number of handlers that raised an error; they never stop the others. Either may be `NULL`.
+- Returns `HLUA_OK` even when handlers fail. `HLUA_ERROR` only for misuse or hlua failures: a bad event name or ref, nesting deeper than 8 (`hlua: events nested too deeply`), out of memory.
+
+The scripts' own `unsubscribe(event, handler)` returns whether the handler was subscribed, `event_set(key, value)` returns the new value, and `fire(event, fields, writable)` fires from a script (returns `ok, fields, failed`). The error texts are in [errors.md](errors.md); a full walk-through is in [callbacks and refs, section 6](callbacks-and-refs.md#6-events-subscribers-can-change-or-cancel).
+
+An armor script cancels any hit over 50:
+
+**Test:** `doc_example_c_api_fire`
+
+```c
+hlua_World *w = hlua_world_new();
+const char *code =
+  "subscribe('hit', function(e, source)\n"
+  "  print(source, e.damage)\n"
+  "  if e.damage > 50 then return false end\n"
+  "end)\n";
+hlua_load(w, "armor", code, strlen(code), NULL);
+
+hlua_Ref e = hlua_table_new(w);
+hlua_Value k = {0}, v = {0};
+int32_t cancelled = 0, failed = 0;
+k.type = HLUA_STRING;
+k.str = "damage";
+k.len = 6;
+v.type = HLUA_INTEGER;
+v.integer = 70;
+hlua_table_set(w, e, &k, &v);
+
+hlua_fire(w, "hit", e, NULL, 0, &cancelled, &failed);
+printf("cancelled %d, failed %d\n", cancelled, failed);
+
+hlua_release(w, e);
+hlua_world_free(w);
+```
+
+Output:
+
+```text
+host	70
+cancelled 1, failed 0
+```
 
 ## Tables and refs
 
-A table or function crosses the boundary as a ref: a `hlua_Ref` handle to a value the world holds. `0` means none. The table functions use raw access (`lua_rawget`, `lua_rawset`, `lua_next`, `lua_rawlen`), so `__index`, `__newindex` and `__len` are never called. Strings you pass in are copied into Lua.
+A table, function or coroutine crosses the boundary as a ref: a `hlua_Ref` handle to a value the world holds. `0` means none. A ref is only valid in the world that produced it: every call that takes a ref from another world fails with `hlua: value belongs to another world`, and `hlua_release` ignores it. The table functions use raw access (`lua_rawget`, `lua_rawset`, `lua_next`, `lua_rawlen`), so `__index`, `__newindex` and `__len` are never called. Strings you pass in are copied into Lua.
 
 ### `hlua_table_new`
 
@@ -1246,6 +1513,8 @@ hlua_Ref hlua_table_new(hlua_World *w);
 Creates an empty table in the world and returns a ref to it. Returns `0` for a `NULL` world or when the table cannot be created. The table lives until you release the ref.
 
 Create a table, store an item name in it, read the name back, and release the ref.
+
+**Test:** `doc_example_c_api_table_new`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1282,9 +1551,11 @@ damage is nil: 1
 int hlua_table_get(hlua_World *w, hlua_Ref t, const hlua_Value *key, hlua_Value *out);
 ```
 
-Reads `t[key]` with raw access into `*out`. A missing key gives `HLUA_NIL`. Returns `HLUA_OK`, or `HLUA_ERROR` with `hlua: not a table` when `t` is not a table ref, or `invalid arguments` when `key` or `out` is `NULL`. A string value is valid until the next get, call or next at this level. A table or function value is a new ref to release.
+Reads `t[key]` with raw access into `*out`. A missing key gives `HLUA_NIL`. Returns `HLUA_OK`, or `HLUA_ERROR` with `hlua: not a table` when `t` is not a table ref, or `invalid arguments` when `key` or `out` is `NULL`. A string value is valid until the next get, call or next at this level. A table, function or coroutine value is a new ref to release.
 
 A script returns an item table. Read one field, then a key that does not exist.
+
+**Test:** `doc_example_c_api_table_get`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1328,6 +1599,8 @@ Sets `t[key] = val` with raw access. Setting `val` to nil removes the key. Retur
 
 Set a field, overwrite it, then remove it by setting nil.
 
+**Test:** `doc_example_c_api_table_set_1`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Ref item = hlua_table_new(w);
@@ -1363,6 +1636,8 @@ removed: 1
 
 A nil key is refused with Lua's own message.
 
+**Test:** `doc_example_c_api_table_set_2`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Ref item = hlua_table_new(w);
@@ -1391,9 +1666,11 @@ int hlua_table_next(hlua_World *w, hlua_Ref t, hlua_Value *key, hlua_Value *val)
 
 Walks a table. Start with `key->type == HLUA_NIL`. Each call that returns 1 writes the next pair to `*key` and `*val`; pass the key back in to get the next pair. Returns 1 for a pair, 0 when the walk is over (`val` is then nil and `key` is unchanged), or -1 on error (`hlua: not a table`, `invalid arguments`). The order is Lua's `next` order and is not defined.
 
-Refs: each table or function key or value is a new ref. Release a value once you have used it, since the next call overwrites it. A table or function key is still needed by the next call, so release it after that call returns. When the walk returns 0, the last key still holds a ref, so release it then. The second example below does this.
+Refs: each table, function or coroutine key or value is a new ref. Release a value once you have used it, since the next call overwrites it. A table, function or coroutine key is still needed by the next call, so release it after that call returns. When the walk returns 0, the last key still holds a ref, so release it then. The second example below does this.
 
 Walk a list of integer keys. Integer keys and values need no release. Start with a nil key and stop when the call returns something other than 1.
+
+**Test:** `doc_example_c_api_table_next_1`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1427,6 +1704,8 @@ Output:
 ```
 
 When the keys are tables, each key is a ref. Release it after the next call has used it. The walk may visit the pairs in any order.
+
+**Test:** `doc_example_c_api_table_next_2`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1473,6 +1752,8 @@ Writes the raw length of table `t` to `*len`. `__len` is not called. Returns `HL
 
 Build a table with three entries and read its raw length. A bad ref is an error.
 
+**Test:** `doc_example_c_api_table_len`
+
 ```c
 hlua_World *w = hlua_world_new();
 hlua_Ref list = hlua_table_new(w);
@@ -1508,9 +1789,11 @@ error: hlua: not a table
 void hlua_release(hlua_World *w, hlua_Ref r);
 ```
 
-Releases a ref. After this the ref must not be used. Releasing the same ref twice is undefined. A `NULL` world or ref `0` does nothing. The value becomes collectable once nothing else holds it. The examples above release their refs.
+Releases a ref. Using the ref afterwards fails with `hlua: invalid or released reference`. Releasing the same ref twice, or a ref that was never handed out, does nothing, and so do a `NULL` world, ref `0` and a ref from another world. Ref numbers are not reused, so a released ref never names a newer value. The value becomes collectable once nothing else holds it. The examples above release their refs.
 
 Release a ref when you are done with it, and do not use it afterwards. Releasing `0` does nothing.
+
+**Test:** `doc_example_c_api_release`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1532,6 +1815,39 @@ released
 ```
 
 
+### `hlua_liverefs`
+
+```c
+uint64_t hlua_liverefs(hlua_World *w);
+```
+
+The number of refs handed out by `w` and not yet released: every table, function or coroutine value that `hlua_call`, `hlua_callref`, `hlua_resume`, `hlua_table_get`, `hlua_table_next` or a callback argument gave you, plus every `hlua_table_new`. `hlua_release` lowers it by one; a double release or a release of 0 changes nothing. Returns 0 for a `NULL` world. Read it before and after a stretch of code to find a ref leak: if the second number is higher, something kept a ref.
+
+Count the refs around one table.
+
+**Test:** `doc_example_c_api_liverefs`
+
+```c
+hlua_World *w = hlua_world_new();
+
+uint64_t before = hlua_liverefs(w);
+hlua_Ref t = hlua_table_new(w);
+uint64_t during = hlua_liverefs(w);   /* before + 1 */
+hlua_release(w, t);
+uint64_t after = hlua_liverefs(w);    /* before again */
+
+printf("before %llu, during %llu, after %llu\n",
+       (unsigned long long)before, (unsigned long long)during, (unsigned long long)after);
+
+hlua_world_free(w);
+```
+
+Output:
+
+```text
+before 0, during 1, after 0
+```
+
 ## Callbacks
 
 A callback is a C function that a script calls by name. `hlua_register` makes one a global of a script, or of every script when the scope is `0`. A script's own callback hides a global of the same name in that script. A callback runs inside the script's call and may call any `hlua_*` function. The callback contract and the patterns for keeping refs are in [callbacks-and-refs.md](callbacks-and-refs.md).
@@ -1549,7 +1865,7 @@ Makes `name` a global function of script `s`, or of every loaded script and ever
 
 All-or-nothing: returns `HLUA_ERROR` for an unknown `s` or a `NULL` `f` (`unknown script or no callback`), a bad name, a memory failure, or a failed install. Invalid arguments leave any old callback of the same (s, name) in place. A later failure (memory or install) removes it too, and then `f` is never called, so you may free `ud`.
 
-Arguments: `args` is valid until `f` returns. At most 32 arrive (`HLUA_MAXARGS`). With more, the script fails with `hlua: too many callback arguments` and `f` is not called. A table or function argument is a new ref: release it when done.
+Arguments: `args` is valid until `f` returns. At most 32 arrive (`HLUA_MAXARGS`). With more, the script fails with `hlua: too many callback arguments` and `f` is not called. A table, function or coroutine argument is a new ref: release it when done.
 
 Results: `f` writes at most `maxout` (16) values to `out` and sets `*nout`. A count above 16 fails the script with `hlua: callback returned N results`. Result strings are copied as soon as `f` returns. Result refs stay yours.
 
@@ -1575,6 +1891,8 @@ static int safe_read(void *ud, hlua_World *w, hlua_Script caller,
 ```
 
 Register it for one script. The script tries a forbidden file inside `pcall`, then the allowed one.
+
+**Test:** `doc_example_c_api_register_1`
 
 ```c
 hlua_World *w = hlua_world_new();
@@ -1602,12 +1920,26 @@ config: volume=7
 secret: access denied
 ```
 
+A callback that does nothing.
+
+```c
+static int noop(void *ud, hlua_World *w, hlua_Script caller,
+                const hlua_Value *args, int32_t nargs,
+                hlua_Value *out, int32_t maxout, int32_t *nout) {
+  (void)ud; (void)w; (void)caller; (void)args; (void)nargs; (void)out; (void)maxout;
+  *nout = 0;
+  return HLUA_OK;
+}
+```
+
 A name with a dot is refused.
+
+**Test:** `doc_example_c_api_register_2`
 
 ```c
 hlua_World *w = hlua_world_new();
 
-if (hlua_register(w, 0, "bad.name", safe_read, NULL) == HLUA_ERROR)
+if (hlua_register(w, 0, "bad.name", noop, NULL) == HLUA_ERROR)
   printf("error: %s\n", hlua_lasterror(w));
 
 hlua_world_free(w);
@@ -1646,6 +1978,8 @@ static int hello(void *ud, hlua_World *w, hlua_Script caller,
 ```
 
 Register `hello` as a global. One script keeps a copy of it in `kept`; another call looks it up fresh. After `hlua_unregister`, the fresh lookup fails, and the old copy raises its own error.
+
+**Test:** `doc_example_c_api_unregister`
 
 ```c
 hlua_World *w = hlua_world_new();

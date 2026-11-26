@@ -6,8 +6,8 @@ namespace Hlua
     public sealed class LuaFunction : IDisposable
     {
         internal readonly LuaWorld World;
-        internal uint Ref;
-        internal LuaFunction(LuaWorld world, uint rf) { World = world; Ref = rf; }
+        internal ulong Ref;
+        internal LuaFunction(LuaWorld world, ulong rf) { World = world; Ref = rf; }
 
         ~LuaFunction() { if (Ref != 0) World.Dead.Enqueue(Ref); } // never native code here: wrong thread
 

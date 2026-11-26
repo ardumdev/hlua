@@ -29,6 +29,7 @@ If a script passes arguments that `A` cannot take, the call raises a Lua error w
 
 A callback registered on the world is a global in every script:
 
+**Test:** `doc_example_rust_callbacks_world_wide`
 ```rust
 use hlua::{Policy, World};
 
@@ -55,6 +56,7 @@ add(2, 3) = 5
 
 `Script::register` adds the global to that script alone. Other scripts see `nil`.
 
+**Test:** `doc_example_rust_callbacks_per_script`
 ```rust
 use hlua::{Policy, Script, World};
 
@@ -84,6 +86,7 @@ enemy sees: None
 
 If the arguments do not convert, the script gets a Lua error and the closure does not run:
 
+**Test:** `doc_example_rust_callbacks_bad_arguments`
 ```rust
 use hlua::{Policy, World};
 
@@ -115,10 +118,13 @@ hlua: expected i64, got string
 - `Ok(v)` returns `v` as usual.
 - `Err(e)` raises a Lua error whose text is `e.to_string()`.
 
+A closure may also return `Yield(values)`, or `Result<Yield<T>, E>`, to make the calling script's coroutine wait; see [coroutines-and-threads.md](coroutines-and-threads.md#yield-a-callback-that-makes-the-script-wait).
+
 ### Returning a table
 
 Build the table with the caller's world:
 
+**Test:** `doc_example_rust_callbacks_returning_a_table`
 ```rust
 use hlua::{Policy, Script, Table, World};
 
@@ -149,6 +155,7 @@ count: 7
 
 An `Err` is caught by `pcall` in the script. Without `pcall`, the error ends the host's `call` as an `Err`.
 
+**Test:** `doc_example_rust_callbacks_returning_an_error`
 ```rust
 use hlua::{Policy, World};
 
@@ -201,6 +208,7 @@ host got: cannot afford 500
 
 The script below catches the panic with `pcall`, yet the host call still panics when it returns. (Rust's default panic hook also prints the panic message to stderr, which is not shown here.)
 
+**Test:** `doc_example_rust_callbacks_panic_caught`
 ```rust
 use hlua::{Policy, World};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -236,6 +244,7 @@ host call panicked: true
 
 What the script itself saw:
 
+**Test:** `doc_example_rust_callbacks_panic_abort_free`
 ```rust
 use hlua::{Policy, World};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -276,6 +285,7 @@ script saw: callback failed
 - A removed or replaced closure is dropped when the outermost host call returns, or at once if no call is running. A closure that owns a resource releases it then.
 - A callback may unregister or replace itself while it runs. Its closure is dropped only after the outermost call returns.
 
+**Test:** `doc_example_rust_callbacks_unregister_replace`
 ```rust
 use hlua::{Policy, World};
 
@@ -326,6 +336,7 @@ The resolver decides which names may load. Check the name before you serve anyth
 
 This resolver serves one library, `util`, and refuses every other name:
 
+**Test:** `doc_example_rust_callbacks_resolver`
 ```rust
 use hlua::{Policy, World};
 
@@ -398,6 +409,7 @@ end
 
 The resolver maps `<mod>` to `mods/<mod>/<mod>.lua` and `<mod>.<file>` to `mods/<mod>/<file>.lua`. It checks the name first and accepts one or two segments made only of `A-Z a-z 0-9 _`; names come from untrusted mod scripts, so this blocks path traversal out of `mods/`. A bad name or a missing file gives no script, and the script sees `could not load script`. Mods load with the safe policy. Run the program from the folder that contains `mods/`.
 
+**Test:** `doc_example_rust_callbacks_mods_folder`
 ```rust
 use hlua::{Policy, World};
 
@@ -462,6 +474,7 @@ bad2 -> game:10: hlua: could not load script 'shop.a.b'
 
 A callback that calls another script, with the `Script` kept in a slot:
 
+**Test:** `doc_example_rust_callbacks_ownership_cycles`
 ```rust
 use hlua::{Policy, Script, World};
 use std::cell::RefCell;
@@ -495,14 +508,192 @@ twice(21) = 42
 ```
 
 
+## Events subscribers can change or cancel
+
+Scripts with `Libs::EVENTS` (part of `Libs::SAFE`) have the globals `subscribe(event, handler)`, `unsubscribe(event, handler)`, `event_set(key, value)` and `fire(event, fields, writable)`. The host fires an event with `World::fire(event, &table, &[writable])`: it builds a table with the fields and lists the ones handlers may change. Each handler is called as `handler(e, source)`: `e` is a copy of the fields, `source` is `"host"` for events the host fired or the name of the script that fired it. Handlers run in script load order, then in subscription order. `fire` returns `Fired { cancelled, failed }`.
+
+First, the host creates an event and Lua handles it. Nothing is writable and nothing cancels; each script prints what it got.
+
+```lua
+-- greeter.lua
+subscribe("player_joined", function(e, source)
+  print("greeter: welcome " .. e.name .. " (level " .. e.level .. "), source " .. source)
+end)
+
+-- logger.lua
+subscribe("player_joined", function(e, source)
+  print("logger: " .. e.name .. " joined, source " .. source)
+end)
+```
+
+**Test:** `doc_example_rust_callbacks_host_event`
+```rust
+use hlua::{Policy, World};
+
+const GREETER: &str = r#"
+subscribe("player_joined", function(e, source)
+  print("greeter: welcome " .. e.name .. " (level " .. e.level .. "), source " .. source)
+end)
+"#;
+
+const LOGGER: &str = r#"
+subscribe("player_joined", function(e, source)
+  print("logger: " .. e.name .. " joined, source " .. source)
+end)
+"#;
+
+fn main() -> hlua::Result<()> {
+    let world = World::new();
+    world.load("greeter", GREETER, Policy::safe())?;
+    world.load("logger", LOGGER, Policy::safe())?;
+
+    // The event: { name = "ann", level = 3 }
+    let e = world.create_table()?;
+    e.set("name", "ann")?;
+    e.set("level", 3)?;
+
+    let fired = world.fire("player_joined", &e, &[])?;
+    println!("cancelled {}, failed {}", fired.cancelled as i32, fired.failed);
+    Ok(())
+}
+```
+
+Output:
+
+```text
+greeter: welcome ann (level 3), source host
+logger: ann joined, source host
+cancelled 0, failed 0
+```
+
+Handlers can also change or cancel the event. Here the host lists `amount` and `bonus` as writable:
+
+```lua
+-- shield.lua
+subscribe("damage", function(e, source)
+  if source ~= "host" then return end  -- ignore events another script faked
+  if e.target == "player" then
+    e.amount = event_set("amount", e.amount // 2)
+  end
+end)
+
+-- god.lua
+subscribe("damage", function(e)
+  if e.target == "king" then return false end
+end)
+
+-- prankster.lua
+local seen, errs = {}, {}
+subscribe("damage", function(e)
+  seen[#seen + 1] = e.target
+  errs = {
+    select(2, pcall(event_set, "target", "nobody")),  -- read-only
+    select(2, pcall(event_set, "amount", "lots")),    -- wrong type
+    select(2, pcall(event_set, "bonus", 1)),          -- writable, but not in the event
+  }
+end)
+exports.report = function()
+  return "saw " .. table.concat(seen, ",") .. "; " .. table.concat(errs, "; ")
+end
+exports.poke = function()
+  return select(2, pcall(event_set, "amount", 1))
+end
+```
+
+**Test:** `doc_example_rust_callbacks_events`
+```rust
+use hlua::{Policy, World};
+
+const SHIELD: &str = r#"
+subscribe("damage", function(e, source)
+  if source ~= "host" then return end  -- ignore events another script faked
+  if e.target == "player" then
+    e.amount = event_set("amount", e.amount // 2)
+  end
+end)
+"#;
+
+const GOD: &str = r#"
+subscribe("damage", function(e)
+  if e.target == "king" then return false end
+end)
+"#;
+
+const PRANKSTER: &str = r#"
+local seen, errs = {}, {}
+subscribe("damage", function(e)
+  seen[#seen + 1] = e.target
+  errs = {
+    select(2, pcall(event_set, "target", "nobody")),  -- read-only
+    select(2, pcall(event_set, "amount", "lots")),    -- wrong type
+    select(2, pcall(event_set, "bonus", 1)),          -- writable, but not in the event
+  }
+end)
+exports.report = function()
+  return "saw " .. table.concat(seen, ",") .. "; " .. table.concat(errs, "; ")
+end
+exports.poke = function()
+  return select(2, pcall(event_set, "amount", 1))
+end
+"#;
+
+fn damage(world: &World, target: &str, amount: i64) -> hlua::Result<()> {
+    let e = world.create_table()?;
+    e.set("target", target)?;
+    e.set("amount", amount)?;
+    let fired = world.fire("damage", &e, &["amount", "bonus"])?;
+    let amount: i64 = e.get("amount")?; // the final value
+    println!("damage on {target}: amount {amount}{}", if fired.cancelled { " (cancelled)" } else { "" });
+    Ok(())
+}
+
+fn main() -> hlua::Result<()> {
+    let world = World::new();
+    // Handlers run in load order.
+    world.load("shield", SHIELD, Policy::safe())?;
+    world.load("god", GOD, Policy::safe())?;
+    let prankster = world.load("prankster", PRANKSTER, Policy::safe())?;
+
+    // No event is being handled yet.
+    println!("poke: {}", prankster.call::<String>("poke", ())?);
+
+    damage(&world, "player", 10)?;
+    damage(&world, "king", 10)?;
+    damage(&world, "orc", 7)?;
+
+    println!("prankster: {}", prankster.call::<String>("report", ())?);
+    Ok(())
+}
+```
+
+Output:
+
+```text
+poke: hlua: event_set called outside an event
+damage on player: amount 5
+damage on king: amount 10 (cancelled)
+damage on orc: amount 7
+prankster: saw player,orc; hlua: event field 'target' is read-only; hlua: event field 'amount' must be a number; hlua: event has no field 'bonus'
+```
+
+The rules:
+
+- Each handler gets a copy `e` of the fields, so editing `e` in place never reaches the host; changes go through `event_set`. After `fire` the table holds the final values.
+- `event_set(key, value)` changes the event for later handlers and for the host, and returns the new value. It only works inside a handler: outside one it raises `hlua: event_set called outside an event` (the `poke` line).
+- Any field not listed as writable raises `hlua: event field '<key>' is read-only`. A value of another Lua type raises `hlua: event field '<key>' must be a <type>`, and a writable key the event does not have raises `hlua: event has no field '<key>'`. These are normal script errors that `pcall` can catch.
+- A handler that returns `false` cancels the event: later handlers do not run (`prankster` never sees the king) and `Fired::cancelled` is true.
+- A handler that raises an error is isolated: it counts in `Fired::failed` and the next handler still runs. Handlers run under their own script's budget.
+- A script that fires an event itself is the `source` (`"host"` is not allowed as a script name), so a handler that only trusts the host starts with `if source ~= "host" then return end`. Events nest at most 8 deep (`hlua: events nested too deeply`). For script-to-script events see [exports](exports.md#example-events-between-scripts).
+
 ## Threading
 
-`World`, `Script`, `Table` and `Function` all hold an `Rc`, so none of them is `Send`. Create a world, load scripts and make every call from one thread. Callbacks run on the thread that made the call into the script. Do not move a world to another thread.
+`World`, `Script`, `Table` and `Function` all hold an `Rc`, so none of them is `Send`. Create a world, load scripts and make every call from one thread. Callbacks run on the thread that made the call into the script. Do not move a world to another thread; give each thread its own world ([coroutines-and-threads.md](coroutines-and-threads.md#threads)).
 
 ## Worked example: a safe host API
 
 This program puts the rules together. A world-wide `spawn` checks its inputs and returns an error value for bad ones. The untrusted script calls it with `pcall`, so a bad call cannot crash the host. A resolver serves one named library and refuses every other name. The callback captures only `Rc<RefCell<...>>` host state, not a `Script`, so there is no cycle.
 
+**Test:** `doc_example_rust_callbacks_safe_host_api`
 ```rust
 use hlua::{Policy, Script, World};
 use std::cell::RefCell;

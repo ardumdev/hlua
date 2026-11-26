@@ -85,6 +85,8 @@ Integer arguments and results use `hlua_Value` with `type = HLUA_INTEGER`. Other
 
 The script is a C string. It keeps `hp` in a local variable and exports two functions.
 
+**Test:** `doc_example_c_getting_started_enemy`
+
 ```c
 #include <stdio.h>
 #include <string.h>

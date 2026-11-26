@@ -34,7 +34,7 @@ esc_collectgarbage|global 'collectgarbage'
 esc_gc|__gc metamethods are not allowed
 esc_view_write|exports of 'core' are read-only
 esc_globals|returned none
-# custom (in code): esc_coroutine
+# custom (in code): esc_coroutine (resumes loop_victim's endless coroutine: false + the call limit, the owner paid)
 # custom (in code): esc_exports_tamper
 
 # safe-API abuse: refused by the host's validation, state stays valid (Healthy checks entities)

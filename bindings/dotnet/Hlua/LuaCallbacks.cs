@@ -72,8 +72,9 @@ namespace Hlua
         {
             var w = _world;
             w.FreeResultStrings(); // hlua copied the previous callback's result strings already
-            var raw = new object?[nargs];
-            for (int i = 0; i < nargs; i++) raw[i] = Values.FromLua(w, args[i]);
+            object?[] raw;
+            try { raw = Values.FromLuaAll(w, args, nargs); }
+            catch (LuaException e) { return Fail(e.Message); }
             var call = new object?[_types.Length];
             object? r;
             try
@@ -83,7 +84,7 @@ namespace Hlua
                 if (_rawArgs) call[k] = raw;
                 else
                     for (int i = 0; k < call.Length; i++, k++)
-                        call[k] = i < nargs ? Values.Convert(raw[i], _types[k], w.Budget) : _types[k].IsValueType ? Activator.CreateInstance(_types[k]) : null;
+                        call[k] = i < nargs ? Values.Convert(raw[i], _types[k], w.BudgetFor(caller)) : _types[k].IsValueType ? Activator.CreateInstance(_types[k]) : null;
             }
             catch (Exception e) when (e is InvalidCastException || e is OverflowException)
             {
@@ -100,10 +101,11 @@ namespace Hlua
             finally { Dispose(raw, call); }
             if (_void) return 0;
             object?[] res;
-            if (r is ITuple t) { res = new object?[t.Length]; for (int i = 0; i < t.Length; i++) res[i] = t[i]; }
+            if (r is LuaYield y) res = y.Values;
+            else if (r is ITuple t) { res = new object?[t.Length]; for (int i = 0; i < t.Length; i++) res[i] = t[i]; }
             else res = new[] { r };
             *nout = Values.Results(w, res, @out, maxout);
-            return 0;
+            return r is LuaYield ? Native.Yield : 0;
         }
 
         // Received tables/functions handed to the delegate are its own; the rest are released here.

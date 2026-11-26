@@ -1,4 +1,4 @@
-use hlua::{Policy, Script, Table, Value, World};
+use hlua::{Function, Policy, Script, Table, Value, World};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -346,4 +346,58 @@ fn repeated_conversions_share_one_budget_per_host_entry() {
     assert!(t.elapsed().as_secs() < 10);
     let (n, _): (i64, String) = s.call("f", 5).unwrap();
     assert_eq!(n, 5, "budget resets at the next host entry");
+}
+
+// A callback that calls back into Lua (each(fn)) must not reset the caller's budget: nested conversions count like direct ones.
+#[test]
+fn reentrant_callbacks_share_the_callers_budget() {
+    let w = World::new();
+    w.register("grid", |_, g: Vec<Vec<i64>>| g.len() as i64).unwrap();
+    w.register("each", |_, f: Function| f.call::<bool>(()).unwrap_or(false)).unwrap(); // an exhausted budget also refuses the bool result
+    let s = load(&w, "a", "local r = {} for i = 1, 1000 do r[i] = i end local g = {} for i = 1, 100 do g[i] = r end\nfunction exports.f(n) for i = 1, n do if not each(function() return (pcall(grid, g)) end) then return i - 1 end end return n end");
+    assert_eq!(s.call::<i64>("f", 20).unwrap(), 9, "same cap as calling grid directly");
+}
+
+// Pairs charges every key/value: 2M entries aliasing one 1 MB string must stop at the cap, not copy 2 TB.
+#[test]
+fn pairs_on_aliased_strings_hits_the_cap() {
+    let w = World::new();
+    let s = load(&w, "a", "function exports.f() local s = string.rep('x', 1 << 20) local t = {} for i = 1, 2000000 do t[i] = s end return t end");
+    let t: Table = s.call("f", ()).unwrap();
+    let start = std::time::Instant::now();
+    let err = t.pairs::<i64, String>().take(1000).find_map(|r| r.err());
+    assert!(err.expect("cap must trip").to_string().contains("value too large to convert"));
+    assert!(start.elapsed().as_secs() < 10);
+}
+
+// One script exhausting its conversion budget must not make another script's callback fail in the same host entry.
+#[test]
+fn one_callers_budget_does_not_block_another() {
+    let w = World::new();
+    w.register("grid", |_, g: Vec<Vec<i64>>| g.len() as i64).unwrap();
+    w.set_resolver(|_| Some(("function exports.g() local r = {} for i = 1, 1000 do r[i] = i end local g = {} for i = 1, 100 do g[i] = r end return pcall(grid, g) end".to_string(), Policy::safe())));
+    let a = load(&w, "a", "local r = {} for i = 1, 1000 do r[i] = i end local g = {} for i = 1, 100 do g[i] = r end\nfunction exports.f() for i = 1, 20 do if not pcall(grid, g) then break end end return scripts.b.g() end");
+    assert!(a.call::<bool>("f", ()).unwrap(), "b's budget is its own");
+}
+
+// Table::get gets a fresh budget per call even inside a callback (where enter() does not reset): 100 x 1 MB (> the 64 MB cap in total) all succeed, one value over the cap fails.
+#[test]
+fn table_get_has_a_fresh_budget_per_call() {
+    let w = World::new();
+    w.register("probe", |_, t: Table| -> String {
+        for i in 1..=100i64 {
+            if let Err(e) = t.get::<_, String>(i) {
+                return format!("get {i}: {e}");
+            }
+        }
+        match t.get::<_, String>("big") {
+            Err(e) => e.to_string(),
+            Ok(_) => "big succeeded".into(),
+        }
+    })
+    .unwrap();
+    let s = load(&w, "a", "function exports.f() local s = string.rep('x', 1 << 20) local t = {} for i = 1, 100 do t[i] = s end t.big = string.rep('x', 65 << 20) return probe(t) end");
+    let r = s.call::<String>("f", ()).unwrap();
+    assert!(!r.starts_with("get "), "{r}");
+    assert!(r.contains("value too large to convert"), "{r}");
 }

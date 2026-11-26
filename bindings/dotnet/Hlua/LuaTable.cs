@@ -8,8 +8,8 @@ namespace Hlua
     public sealed class LuaTable : IDisposable, IEnumerable<KeyValuePair<object, object?>>
     {
         internal readonly LuaWorld World;
-        internal uint Ref;
-        internal LuaTable(LuaWorld world, uint rf) { World = world; Ref = rf; }
+        internal ulong Ref;
+        internal LuaTable(LuaWorld world, ulong rf) { World = world; Ref = rf; }
 
         ~LuaTable() { if (Ref != 0) World.Dead.Enqueue(Ref); } // never native code here: wrong thread
 
@@ -30,14 +30,15 @@ namespace Hlua
         /// <summary>Pairs enumeration. Yielded table/function keys and values are yours to dispose, even mid-loop.</summary>
         public IEnumerator<KeyValuePair<object, object?>> GetEnumerator()
         {
+            var b = new Values.Budget(); // caps the whole walk
             object? cursor = null; // the managed key is re-marshalled for the next step, never the old native string
             try
             {
-                while (Values.TableNext(World, Ref, cursor) is KeyValuePair<object, object?> kv)
+                while (Values.TableNext(World, Ref, cursor, b) is KeyValuePair<object, object?> kv)
                 {
                     GC.KeepAlive(this);
                     (cursor as IDisposable)?.Dispose();
-                    cursor = kv.Key is LuaTable or LuaFunction ? Values.Dup(World, kv.Key) : kv.Key; // own ref: the caller may dispose kv.Key
+                    cursor = kv.Key is LuaTable or LuaFunction or LuaCoroutine ? Values.Dup(World, kv.Key) : kv.Key; // own ref: the caller may dispose kv.Key
                     yield return kv;
                 }
             }

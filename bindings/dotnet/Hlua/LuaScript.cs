@@ -31,6 +31,15 @@ namespace Hlua
             }
         }
 
+        /// <summary>Runs a full garbage collection in this script. Throws LuaException if it is unloaded or running (a callback cannot collect its caller).</summary>
+        public void CollectGarbage()
+        {
+            var h = World.Check();
+            int rc = Native.hlua_collect(h, _id); // __gc finalizers may call callbacks
+            World.RethrowPending();
+            if (rc != 0) throw World.Error();
+        }
+
         /// <summary>Libs are ignored by hlua after load.</summary>
         public unsafe void SetLimits(LuaPolicy policy)
         {

@@ -369,6 +369,8 @@ typedef struct global_State {
   lua_WarnFunction warnf;  /* warning function */
   void *ud_warn;         /* auxiliary data to 'warnf' */
   int (*finpause) (lua_State *L);  /* hlua: host gate, nonzero keeps finalizers queued (lgc.c) */
+  void (*arm) (lua_State *L);  /* hlua: called when a thread runs again (resume, close, resumer back) */
+  lu_byte showids;  /* hlua: nonzero shows ids, not addresses, to scripts (lua_toshownpointer) */
   LX mainth;  /* main thread of this state */
 } global_State;
 
@@ -446,6 +448,7 @@ LUAI_FUNC void luaE_incCstack (lua_State *L);
 LUAI_FUNC void luaE_warning (lua_State *L, const char *msg, int tocont);
 LUAI_FUNC void luaE_warnerror (lua_State *L, const char *where);
 LUAI_FUNC TStatus luaE_resetthread (lua_State *L, TStatus status);
+LUAI_FUNC void luaE_carrycount (lua_State *to, lua_State *from);  /* hlua */
 
 
 #endif

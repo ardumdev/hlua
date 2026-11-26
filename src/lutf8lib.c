@@ -20,6 +20,9 @@
 #include "lualib.h"
 #include "llimits.h"
 
+/* hlua: charge C-loop work to the step budget; approximate units, clamped to int */
+#define CLAMPSTEPS(n)  ((n) > INT_MAX ? INT_MAX : (int)(n))
+
 
 #define MAXUNICODE	0x10FFFFu
 
@@ -98,6 +101,7 @@ static int utflen (lua_State *L) {
                    "initial position out of bounds");
   luaL_argcheck(L, --posj < (lua_Integer)len, 3,
                    "final position out of bounds");
+  if (posj >= posi) lua_countsteps(L, CLAMPSTEPS(posj - posi + 1));  /* hlua */
   while (posi <= posj) {
     const char *s1 = utf8_decode(s + posi, NULL, !lax);
     if (s1 == NULL) {  /* conversion error? */
@@ -147,6 +151,9 @@ static int codepoint (lua_State *L) {
 
 
 static void pushutfchar (lua_State *L, int arg) {
+  lua_countsteps(L, 1);
+  if (lua_type(L, arg) == LUA_TSTRING)  /* hlua: numeral strings convert in O(len) */
+    lua_countsteps(L, CLAMPSTEPS(lua_rawlen(L, arg)));
   lua_Unsigned code = (lua_Unsigned)luaL_checkinteger(L, arg);
   luaL_argcheck(L, code <= MAXUTF, arg, "value out of range");
   lua_pushfstring(L, "%U", cast(unsigned long, code));

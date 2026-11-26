@@ -30,7 +30,7 @@ typedef int (*hlua_Callback)(void *ud, hlua_World *w, hlua_Script caller,
 - `ud` is the pointer you passed to `hlua_register`. `caller` is the script that called the function.
 - `args` holds at most 32 values. More than 32 raises `hlua: too many callback arguments` in the script.
 - String arguments are valid until the callback returns. Copy them to keep them.
-- Every TABLE or FUNCTION argument is a new ref. Release it with `hlua_release`, or keep it (see [pattern 3](#3-keep-a-script-function-as-an-event-handler)).
+- Every TABLE, FUNCTION or THREAD argument is a new ref. Release it with `hlua_release`, or keep it (see [pattern 3](#3-keep-a-script-function-as-an-event-handler)).
 - Write at most `maxout` results (16) to `out` and set `*nout`. A count above 16 raises `hlua: callback returned N results` in the script.
 - Result strings are copied right after the callback returns, before any script code or other callback runs. The game may free them after that, for example when its next callback starts.
 - Result refs stay yours. The script gets its own copy of the value, but the ref is still yours to release.
@@ -64,26 +64,32 @@ A script can keep a copy of a callback in a variable. That copy stays in the scr
 | Thing | Valid until | Who frees it |
 |---|---|---|
 | Callback argument string (`args[i].str`) | the callback returns | hlua (copy it to keep it) |
-| Callback argument TABLE or FUNCTION ref | you call `hlua_release` | you |
+| Callback argument TABLE, FUNCTION or THREAD ref | you call `hlua_release` | you |
 | Callback result string (`out[i].str`) | copied right after the callback returns, before any script code runs | you, once hlua has copied it |
-| Callback result TABLE or FUNCTION ref | the callback returns and the script gets its copy; release it after the `hlua_call` that triggered it returns | you |
+| Callback result TABLE, FUNCTION or THREAD ref | the callback returns and the script gets its copy; release it after the `hlua_call` that triggered it returns | you |
 | String result of `hlua_call`, `hlua_callref`, `hlua_table_get`, `hlua_table_next` | the next such call at the same nesting level | the world (copy it to keep it) |
-| TABLE or FUNCTION result of `hlua_call`, `hlua_callref`, `hlua_table_get`, `hlua_table_next`, `hlua_table_new` | you call `hlua_release` | you |
+| TABLE, FUNCTION or THREAD result of `hlua_call`, `hlua_callref`, `hlua_table_get`, `hlua_table_next`, `hlua_table_new` | you call `hlua_release` | you |
 | Ref you pass in (`hlua_table_set`, `hlua_callref` and so on) | you call `hlua_release` | you |
 | `hlua_lasterror` text | the next call on that world | the world |
 | `hlua_scriptname` text | the script is unloaded or the world is freed | the world |
 | `ud` of a callback | after `hlua_unregister` or a replacing `hlua_register` returns, and not inside the callback | you |
 
-Releasing a ref twice is undefined. `hlua_release(w, 0)` does nothing.
+Releasing a ref twice does nothing, and neither does `hlua_release(w, 0)`. Using a released ref fails with `hlua: invalid or released reference`. `hlua_liverefs(w)` counts the refs handed out and not yet released; compare it before and after a stretch of code to find a leak. A ref is only valid in the world that made it (`hlua: value belongs to another world`). A callback may return `HLUA_YIELD` to make the calling coroutine wait; see [coroutines-and-threads.md](coroutines-and-threads.md).
 
 ## Patterns
 
-Each pattern is a callback plus a small script that uses it, with the output it prints. The snippets were compiled and run. In every snippet `w` is a world from `hlua_world_new()`. The two helpers below load a script and call an export with no arguments, printing the string it returns or the error.
+Each pattern is a callback plus a small script that uses it, with the output it prints. Every pattern marked **Test:** is compiled and run by the test suite, as the body of a function after the setup block below. In every snippet `w` is a world from `hlua_world_new()`. The two helpers in the setup block load a script and call an export with no arguments, printing the string it returns or the error.
+
+**Setup:** used by every C example on this page
 
 ```c
 #include <stdio.h>
 #include <string.h>
 #include "hlua.h"
+
+static hlua_World *w;
+static void docex_begin(void) { w = hlua_world_new(); }
+static void docex_end(void) { hlua_world_free(w); }
 
 /* Loads a script and returns its id, or 0 on failure. */
 static hlua_Script load_script(hlua_World *w, const char *name, const char *code,
@@ -147,6 +153,8 @@ static int spawn(void *ud, hlua_World *w, hlua_Script caller,
 
 The script tries a bad kind, a bad position and a good call:
 
+**Test:** `doc_example_c_callbacks_validated_api`
+
 ```c
 const char *code =
   "exports.badKind = function()\n"
@@ -209,6 +217,8 @@ static int get_stats(void *ud, hlua_World *w, hlua_Script caller,
 }
 ```
 
+**Test:** `doc_example_c_callbacks_stats_table`
+
 ```c
 const char *code =
   "exports.hp = function()\n"
@@ -256,6 +266,8 @@ static int on_event(void *ud, hlua_World *w, hlua_Script caller,
 ```
 
 The script registers a handler. Later the host calls it with `hlua_callref` and releases it. A script that passes a non-function gets `onEvent expects a function`.
+
+**Test:** `doc_example_c_callbacks_handler_ref`
 
 ```c
 const char *code =
@@ -314,6 +326,8 @@ static int who_am_i(void *ud, hlua_World *w, hlua_Script caller,
 
 Two scripts with the same code get their own names back:
 
+**Test:** `doc_example_c_callbacks_caller_name`
+
 ```c
 const char *code = "exports.who = function() return 'called by ' .. whoAmI() end\n";
 
@@ -351,6 +365,8 @@ static int ping(void *ud, hlua_World *w, hlua_Script caller,
 
 The script saves `ping` in `kept`, and the host unregisters it:
 
+**Test:** `doc_example_c_callbacks_unregister_copy`
+
 ```c
 const char *code =
   "local kept\n"
@@ -382,3 +398,202 @@ later -> hlua: callback 'ping' was unregistered
 ```
 
 The saved copy was called through `pcall(kept)`, so the text has no position prefix. A direct call in Lua code adds the `<chunk>:<line>:` prefix.
+
+### 6. Events subscribers can change or cancel
+
+Scripts with `HLUA_LIB_EVENTS` (part of `HLUA_LIBS_SAFE`) have the globals `subscribe(event, handler)`, `unsubscribe(event, handler)`, `event_set(key, value)` and `fire(event, fields, writable)`. The host fires an event with `hlua_fire`: it builds a table with the fields and lists the ones handlers may change. Each handler is called as `handler(e, source)`: `e` is a copy of the fields, `source` is `"host"` for events the host fired or the name of the script that fired it. Handlers run in script load order, then in subscription order.
+
+First, the host creates an event and Lua handles it. Nothing is writable and nothing cancels; each script prints what it got.
+
+```lua
+-- greeter.lua
+subscribe("player_joined", function(e, source)
+  print("greeter: welcome " .. e.name .. " (level " .. e.level .. "), source " .. source)
+end)
+
+-- logger.lua
+subscribe("player_joined", function(e, source)
+  print("logger: " .. e.name .. " joined, source " .. source)
+end)
+```
+
+**Test:** `doc_example_c_events_host_fire`
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include "hlua.h"
+
+static hlua_Script load_file(hlua_World *w, const char *path) {
+  char buf[4096];
+  FILE *f = fopen(path, "rb");
+  size_t n;
+
+  if (!f) return 0;
+  n = fread(buf, 1, sizeof buf, f);
+  fclose(f);
+  return hlua_load(w, path, buf, n, NULL);
+}
+
+int main(void) {
+  hlua_World *w = hlua_world_new();
+  hlua_Ref e = hlua_table_new(w);
+  hlua_Value k = {0}, v = {0};
+  int32_t cancelled = 0, failed = 0;
+
+  load_file(w, "greeter.lua");
+  load_file(w, "logger.lua");
+
+  /* The event: { name = "ann", level = 3 } */
+  k.type = HLUA_STRING;
+  k.str = "name";
+  k.len = 4;
+  v.type = HLUA_STRING;
+  v.str = "ann";
+  v.len = 3;
+  hlua_table_set(w, e, &k, &v);
+  k.str = "level";
+  k.len = 5;
+  v.type = HLUA_INTEGER;
+  v.integer = 3;
+  hlua_table_set(w, e, &k, &v);
+
+  if (hlua_fire(w, "player_joined", e, NULL, 0, &cancelled, &failed) == HLUA_OK)
+    printf("cancelled %d, failed %d\n", cancelled, failed);
+
+  hlua_release(w, e);
+  hlua_world_free(w);
+  return 0;
+}
+```
+
+Output:
+
+```text
+greeter: welcome ann (level 3), source host
+logger: ann joined, source host
+cancelled 0, failed 0
+```
+
+Handlers can also change or cancel the event. Here the host lists `amount` and `bonus` as writable:
+
+```lua
+-- shield.lua
+subscribe("damage", function(e, source)
+  if source ~= "host" then return end  -- ignore events another script faked
+  if e.target == "player" then
+    e.amount = event_set("amount", e.amount // 2)
+  end
+end)
+
+-- god.lua
+subscribe("damage", function(e)
+  if e.target == "king" then return false end
+end)
+
+-- prankster.lua
+local seen, errs = {}, {}
+subscribe("damage", function(e)
+  seen[#seen + 1] = e.target
+  errs = {
+    select(2, pcall(event_set, "target", "nobody")),  -- read-only
+    select(2, pcall(event_set, "amount", "lots")),    -- wrong type
+    select(2, pcall(event_set, "bonus", 1)),          -- writable, but not in the event
+  }
+end)
+exports.report = function()
+  return "saw " .. table.concat(seen, ",") .. "; " .. table.concat(errs, "; ")
+end
+exports.poke = function()
+  return select(2, pcall(event_set, "amount", 1))
+end
+```
+
+**Test:** `doc_example_c_events_cancel_modify`
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include "hlua.h"
+
+static hlua_Script load_file(hlua_World *w, const char *path) {
+  char buf[4096];
+  FILE *f = fopen(path, "rb");
+  size_t n;
+
+  if (!f) return 0;
+  n = fread(buf, 1, sizeof buf, f);
+  fclose(f);
+  return hlua_load(w, path, buf, n, NULL);
+}
+
+static void damage(hlua_World *w, const char *target, int64_t amount) {
+  static const char *const writable[] = { "amount", "bonus" };
+  hlua_Ref e = hlua_table_new(w);
+  hlua_Value k = {0}, v = {0};
+  int32_t cancelled = 0;
+
+  k.type = HLUA_STRING;
+  k.str = "target";
+  k.len = 6;
+  v.type = HLUA_STRING;
+  v.str = target;
+  v.len = strlen(target);
+  hlua_table_set(w, e, &k, &v);
+  k.str = "amount";
+  v.type = HLUA_INTEGER;
+  v.integer = amount;
+  hlua_table_set(w, e, &k, &v);
+
+  hlua_fire(w, "damage", e, writable, 2, &cancelled, NULL);
+
+  hlua_table_get(w, e, &k, &v);  /* the final value of amount */
+  printf("damage on %s: amount %lld%s\n", target, (long long)v.integer, cancelled ? " (cancelled)" : "");
+  hlua_release(w, e);
+}
+
+int main(void) {
+  hlua_World *w = hlua_world_new();
+  hlua_Script prankster;
+  hlua_Value out[1];
+  int32_t n = 0;
+
+  /* Handlers run in load order. */
+  load_file(w, "shield.lua");
+  load_file(w, "god.lua");
+  prankster = load_file(w, "prankster.lua");
+
+  /* No event is being handled yet. */
+  if (hlua_call(w, prankster, "poke", NULL, 0, out, 1, &n) == HLUA_OK && n == 1)
+    printf("poke: %.*s\n", (int)out[0].len, out[0].str);
+
+  damage(w, "player", 10);
+  damage(w, "king", 10);
+  damage(w, "orc", 7);
+
+  if (hlua_call(w, prankster, "report", NULL, 0, out, 1, &n) == HLUA_OK && n == 1)
+    printf("prankster: %.*s\n", (int)out[0].len, out[0].str);
+
+  hlua_world_free(w);
+  return 0;
+}
+```
+
+Output:
+
+```text
+poke: hlua: event_set called outside an event
+damage on player: amount 5
+damage on king: amount 10 (cancelled)
+damage on orc: amount 7
+prankster: saw player,orc; hlua: event field 'target' is read-only; hlua: event field 'amount' must be a number; hlua: event has no field 'bonus'
+```
+
+The rules:
+
+- Each handler gets a copy `e` of the fields. Tables are copied into a script, so editing `e` in place never reaches the host; changes go through `event_set`. After `hlua_fire` the fields table holds the final values.
+- `event_set(key, value)` changes the event for later handlers and for the host, and returns the new value (`e.amount = event_set("amount", ...)` keeps the local copy in step). It only works inside a handler, for the event that handler is handling.
+- The host lists the writable fields in `hlua_fire`. Any other field raises `hlua: event field '<key>' is read-only`. A value of another Lua type raises `hlua: event field '<key>' must be a <type>` (integer and float both count as number), and a writable key the event does not have raises `hlua: event has no field '<key>'`. These are normal script errors that `pcall` can catch; `prankster` triggers all three. Outside a handler `event_set` raises `hlua: event_set called outside an event` (the `poke` line above).
+- A handler that returns `false` cancels the event: later handlers do not run (here `prankster` never sees the king) and `*cancelled` is 1. Any other return value, or none, continues.
+- A handler that raises an error is isolated: it counts in `*failed` and the next handler still runs. Handlers run under their own script's budget.
+- `source` is `"host"` for `hlua_fire`. A script that fires an event itself with `fire(event, fields, writable)` is the source (`"host"` is not allowed as a script name), so a handler that only trusts the host starts with `if source ~= "host" then return end`. Events nest at most 8 deep (`hlua: events nested too deeply`).

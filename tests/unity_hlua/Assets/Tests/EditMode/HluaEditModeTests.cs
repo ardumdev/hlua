@@ -37,10 +37,37 @@ public class HluaEditModeTests
     }
 
     [Test]
+    public void CoroutineResumeAndYieldingDelegate()
+    {
+        w.Register("wait", (Func<long, object>)(n => LuaYield.With(n * 10)));
+        var s = w.Load("m", "local co = coroutine.create(function() local a = wait(1) return a end) exports.co = function() return co end", LuaPolicy.Safe);
+        using (var co = s.Call<LuaCoroutine>("co"))
+        {
+            var r = co.Resume();
+            Assert.IsFalse(r.Finished);
+            Assert.AreEqual(10L, r.Values[0]);
+            r = co.Resume(5L);
+            Assert.IsTrue(r.Finished);
+            Assert.AreEqual(5L, r.Values[0]);
+            Assert.AreEqual(LuaCoroutineStatus.Dead, co.Status);
+        }
+    }
+
+    [Test]
     public void ResolverLoadsScript()
     {
         w.Resolver = n => n == "lib" ? ("exports.f = function() return 7 end", LuaPolicy.Safe) : null;
         var s = w.Load("m", "exports.g = function() return scripts.lib.f() end", LuaPolicy.Safe);
         Assert.AreEqual(7, s.Call<int>("g"));
+    }
+
+    [TestCase(LuaLibs.Safe | LuaLibs.NoExport, LuaLibs.Safe, false)]
+    [TestCase(LuaLibs.Safe, LuaLibs.Safe | LuaLibs.NoImport, false)]
+    [TestCase(LuaLibs.Safe, LuaLibs.Safe, true)]
+    public void NoExportNoImport(LuaLibs lib, LuaLibs reader, bool readable)
+    {
+        w.Load("a", "exports.f = function() return 1 end", new LuaPolicy { Libs = lib });
+        var b = w.Load("b", "exports.r = function() return (pcall(function() return scripts.a.f end)) end", new LuaPolicy { Libs = reader });
+        Assert.AreEqual(readable, b.Call<bool>("r"));
     }
 }

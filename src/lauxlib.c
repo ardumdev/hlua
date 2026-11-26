@@ -26,6 +26,7 @@
 
 #include "lauxlib.h"
 #include "llimits.h"
+#include "lmem.h"  /* hlua: luaM_retryalloc_ */
 
 
 /*
@@ -489,6 +490,8 @@ static void *resizebox (lua_State *L, int idx, size_t newsize) {
     void *ud;
     lua_Alloc allocf = lua_getallocf(L, &ud);
     void *temp = allocf(ud, box->box, box->bsize, newsize);
+    if (l_unlikely(temp == NULL && newsize > 0))  /* hlua: box is on the stack, so it survives */
+      temp = luaM_retryalloc_(L, box->box, box->bsize, newsize);
     if (l_unlikely(temp == NULL && newsize > 0)) {  /* allocation error? */
       lua_pushliteral(L, "not enough memory");
       lua_error(L);  /* raise a memory error */
@@ -959,7 +962,7 @@ LUALIB_API const char *luaL_tolstring (lua_State *L, int idx, size_t *len) {
         int tt = luaL_getmetafield(L, idx, "__name");  /* try name */
         const char *kind = (tt == LUA_TSTRING) ? lua_tostring(L, -1) :
                                                  luaL_typename(L, idx);
-        lua_pushfstring(L, "%s: %p", kind, lua_topointer(L, idx));
+        lua_pushfstring(L, "%s: %p", kind, lua_toshownpointer(L, idx));  /* hlua */
         if (tt != LUA_TNIL)
           lua_remove(L, -2);  /* remove '__name' */
         break;

@@ -25,7 +25,7 @@ Arguments are converted when you call `LuaScript.Call` or `LuaFunction.Call`. Ke
 | `float`, `double` | number |
 | `string` | string, UTF-8, may contain NUL |
 | `byte[]` | string of raw bytes; the bytes are not checked as UTF-8 |
-| `LuaTable`, `LuaFunction` | the same table or function; a disposed one throws `ObjectDisposedException` |
+| `LuaTable`, `LuaFunction`, `LuaCoroutine` | the same table, function or coroutine; a disposed one throws `ObjectDisposedException`, and one from another `LuaWorld` throws `LuaException` (`hlua: value belongs to another world`) |
 | `IDictionary`, or any `IEnumerable<KeyValuePair<K, V>>` (for example `Dictionary<K, V>`) | table with those keys and values |
 | any other `IEnumerable` (arrays, `List<T>`, `HashSet<T>`) | table with keys 1 to n |
 
@@ -38,7 +38,12 @@ Any other type throws `ArgumentException`, for example `hlua: cannot pass System
 
 This script returns its arguments unchanged, so you can see which .NET type each Lua value comes back as.
 
+**Test:** `doc_example_csharp_values_and_tables_plain_values`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("args", "exports.echo = function(...) return ... end", LuaPolicy.Safe);
 
@@ -64,7 +69,13 @@ The `byte[]` went in as a Lua string of raw bytes. It is not valid UTF-8, so it 
 
 A list becomes a table with keys 1 to n. A dictionary becomes a table with its keys. A string is never treated as a list.
 
+**Test:** `doc_example_csharp_values_and_tables_lists_and_dictionaries`
+
 ```csharp
+using System;
+using System.Collections.Generic;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("args",
     "exports.kind = function(v) return type(v) end " +
@@ -92,7 +103,12 @@ string
 
 A `ulong` above `long.MaxValue` and a type with no Lua equivalent both fail before the script runs.
 
+**Test:** `doc_example_csharp_values_and_tables_rejected_arguments`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("args", "exports.echo = function(...) return ... end", LuaPolicy.Safe);
 
@@ -125,14 +141,20 @@ hlua: cannot pass System.DateTime to Lua
 | string, not valid UTF-8 | `byte[]` |
 | table | new `LuaTable`; you must dispose it |
 | function | new `LuaFunction`; you must dispose it |
+| coroutine | new `LuaCoroutine`; you must dispose it |
 
-`Call` returns at most 16 results. Extra results are dropped. A thread, userdata or light userdata result is not converted: the call throws `LuaException` (`hlua: cannot pass a thread value`).
+`Call` returns at most 16 results. Extra results are dropped. A coroutine result is a new `LuaCoroutine` that you must dispose (see [coroutines-and-threads.md](coroutines-and-threads.md)).
 
 ### Integers and floats
 
 Lua keeps integers and floats apart, and so does the result. Here `2^53` and `10 / 2` are floats, and `10 // 3` is an integer.
 
+**Test:** `doc_example_csharp_values_and_tables_integers_and_floats`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("results",
     "exports.mixed = function() return 'a\\0b', 2^53, 10 // 3, 10 / 2 end",
@@ -155,26 +177,6 @@ Int64 3
 Double 5
 ```
 
-### A result that cannot be converted
-
-A coroutine is a Lua thread. It cannot cross to the host, so the call fails.
-
-```csharp
-using var w = new LuaWorld();
-var script = w.Load("results",
-    "exports.worker = function() return coroutine.create(function() end) end",
-    LuaPolicy.Safe);
-
-try { script.Call("worker"); }
-catch (LuaException e) { Console.WriteLine(e.Message); }
-```
-
-Output:
-
-```text
-hlua: cannot pass a thread value
-```
-
 ## Typed targets: `Call<T>` and `Get<T>`
 
 `Call<T>` converts the first result to `T`. It returns `default(T)` when the call has no results, and it disposes the other results. `Get<T>` converts the value of one key the same way.
@@ -193,13 +195,18 @@ hlua: cannot pass a thread value
 
 Other targets, such as `decimal` or `HashSet<T>`, throw `InvalidCastException`. A nil result for a non-nullable value type throws `InvalidCastException` too (`expected Int32, got nil`). That is why `Call<int>` of a function that returns nothing gives 0, but a function that returns nil throws.
 
-**Limits.** One call into the world may convert at most 1,000,000 elements and 64 MiB of string data. Past that, `Call<T>` and `Get<T>` throw `InvalidCastException` (`hlua: value too large to convert`). Plain `Call` results are not counted. Each call into the world starts a new count.
+**Limits.** One call into the world may convert at most 1,000,000 elements and 64 MiB of string data. Past that, `Call<T>` and `Get<T>` throw `InvalidCastException` (`hlua: value too large to convert`). Plain `Call` results are not counted. Each call into the world starts a new count. Enumerating a `LuaTable` (`foreach`) shares one count for the whole walk, so aliased big strings cannot slip past the cap; each indexer read or `Get<T>` starts a fresh count. A typed callback gets a separate count per calling script, so one script exhausting its count does not break another script's callback.
 
 ### Numbers, strings and booleans
 
 A number converts to the target type you ask for. An integral float such as `5.0` counts as an integer.
 
+**Test:** `doc_example_csharp_values_and_tables_numbers_strings_booleans`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("typed", "exports.echo = function(v) return v end", LuaPolicy.Safe);
 
@@ -221,7 +228,12 @@ Output:
 
 Each of these results does not fit the target type, so the call throws instead of rounding or cutting the value.
 
+**Test:** `doc_example_csharp_values_and_tables_do_not_fit`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("typed",
     "exports.half = function() return 2.5 end " +
@@ -254,7 +266,12 @@ bytes: InvalidCastException
 
 A call with no results gives `default(T)`. A nil result needs a nullable target.
 
+**Test:** `doc_example_csharp_values_and_tables_nil_and_nullable`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("typed",
     "exports.none = function() end " +
@@ -282,7 +299,13 @@ hlua: expected Int32, got nil
 
 A table can be read as a list, an array or a dictionary in one call. You own the result and there is nothing to dispose.
 
+**Test:** `doc_example_csharp_values_and_tables_tables_as_lists`
+
 ```csharp
+using System;
+using System.Collections.Generic;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("typed",
     "exports.names = function() return {'ann', 'bob'} end " +
@@ -311,7 +334,13 @@ ann,bob
 
 A list target stops at a hole, and an unsupported target type is rejected even when the table would fit.
 
+**Test:** `doc_example_csharp_values_and_tables_tables_do_not_convert`
+
 ```csharp
+using System;
+using System.Collections.Generic;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("typed",
     "exports.holes = function() local t = {} for i = 1, 10 do t[i] = i end t[5] = nil return t end " +
@@ -338,7 +367,13 @@ set: InvalidCastException
 
 A typed call refuses a table of more than 1,000,000 elements and a string of more than 64 MiB. A plain `Call` is not capped, so you can still get such a string as an `object`.
 
+**Test:** `doc_example_csharp_values_and_tables_size_limits`
+
 ```csharp
+using System;
+using System.Collections.Generic;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("limits",
     "exports.bigTable = function() local t = {} for i = 1, 1000001 do t[i] = i end return t end " +
@@ -379,7 +414,12 @@ Raw get and set. The metatable's `__index` and `__newindex` are not used. A miss
 
 Set and read a few keys on a table you create yourself. Integers you store come back as `long`.
 
+**Test:** `doc_example_csharp_values_and_tables_table_set_get`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 using var player = w.CreateTable();
 
@@ -399,7 +439,12 @@ True
 
 Setting `null` removes a key, and `2.0` is the same key as `2`.
 
+**Test:** `doc_example_csharp_values_and_tables_table_null_and_float_keys`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 using var slots = w.CreateTable();
 
@@ -423,7 +468,12 @@ True
 
 Reads `this[key]` and converts it as in the typed-targets table. A missing key gives `null` for a reference type or `T?`. For a non-nullable value type it throws `InvalidCastException`.
 
+**Test:** `doc_example_csharp_values_and_tables_table_get_generic`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 using var player = w.CreateTable();
 player["hp"] = 10;
@@ -447,7 +497,12 @@ hlua: expected Int32, got nil
 
 The raw length. It is a border, not a count: with holes it can return any border. A table with a nil at 5 inside 10 elements still has `Length` 10 here.
 
+**Test:** `doc_example_csharp_values_and_tables_table_length`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("tables",
     "exports.holes = function() local t = {} for i = 1, 10 do t[i] = i end t[5] = nil return t end",
@@ -466,9 +521,14 @@ Output:
 
 ### GetEnumerator (foreach)
 
-Visits every pair. The order is not defined. Each key or value that is a table or function is a new object you own. Dispose it, even inside the loop. Here the values are plain numbers, so there is nothing to dispose; the two `Dispose` lines show the pattern for the general case.
+Visits every pair. The order is not defined. Each key or value that is a table, function or coroutine is a new object you own. Dispose it, even inside the loop. Here the values are plain numbers, so there is nothing to dispose; the two `Dispose` lines show the pattern for the general case.
+
+**Test:** `doc_example_csharp_values_and_tables_table_foreach`
 
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("tables",
     "exports.inventory = function() return {apples = 3, pears = 5} end",
@@ -481,7 +541,7 @@ foreach (var item in inventory)
 {
     total += (long)item.Value!;
 
-    // A table or function key or value is yours to dispose.
+    // A table, function or coroutine key or value is yours to dispose.
     (item.Key as IDisposable)?.Dispose();
     (item.Value as IDisposable)?.Dispose();
 }
@@ -499,7 +559,12 @@ Output:
 
 Indexing a `LuaTable` from C# skips the metatable, so a key that only `__index` would supply reads as `null`.
 
+**Test:** `doc_example_csharp_values_and_tables_table_raw_metatables`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("tables",
     "exports.makeDefaults = function() return setmetatable({}, {__index = function() return 'fallback' end}) end",
@@ -532,7 +597,12 @@ Calls the function and converts the first result to `T`, as above. It disposes t
 
 Get a function out of a script, call it both ways, and dispose it.
 
+**Test:** `doc_example_csharp_values_and_tables_function_call`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("funcs",
     "exports.adder = function() return function(a, b) return a + b end end",
@@ -558,15 +628,20 @@ Output:
 
 - A `LuaTable` or `LuaFunction` you get from Lua is yours. Dispose it when you are done.
 - Passing one as an argument does not hand it over. It is still yours afterwards, and a disposed one is rejected.
-- A table or function you forget to dispose is a leak until its finalizer runs. The finalizer only queues the reference. The world releases queued references at its next call into native code or at `Tick()`. That is a safety net, not a plan. The finalizer never calls native code.
-- A world and its tables belong to one thread. Using a table on another thread, `Dispose` included, throws `InvalidOperationException`.
+- A table, function or coroutine you forget to dispose is a leak until its finalizer runs. The finalizer only queues the reference. The world releases queued references at its next call into native code or at `Tick()`. That is a safety net, not a plan. The finalizer never calls native code.
+- A world and its tables belong to one thread. Using a table on another thread, `Dispose` included, throws `InvalidOperationException`. See [coroutines-and-threads.md](coroutines-and-threads.md#threads).
 - After `LuaWorld.Dispose()`, using one of its tables throws `ObjectDisposedException`. Calling `Dispose` on the table is still safe.
 
 ### Dispose twice, then use
 
 A second `Dispose` is harmless. Any other use of a disposed table throws.
 
+**Test:** `doc_example_csharp_values_and_tables_dispose_twice`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var table = w.CreateTable();
 
@@ -587,7 +662,12 @@ ObjectDisposedException
 
 The call borrows the table. You still own it afterwards, and you dispose it once.
 
+**Test:** `doc_example_csharp_values_and_tables_table_as_argument`
+
 ```csharp
+using System;
+using Hlua;
+
 using var w = new LuaWorld();
 var script = w.Load("own",
     "exports.count = function(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end",
@@ -614,6 +694,8 @@ ObjectDisposedException
 ## Worked example
 
 This program converts both ways, reads a table, keeps a function value, and disposes everything it owns. It has its own world.
+
+**Test:** `doc_example_csharp_values_and_tables_worked_example`
 
 ```csharp
 using System;

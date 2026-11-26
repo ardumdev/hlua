@@ -22,6 +22,7 @@ A script's chunk runs with a global `exports` table already in place. Put the fu
 Install a resolver with `hlua_world_resolver`. Its type is `typedef int (*hlua_Resolver)(void *ud, hlua_World *w, const char *name)`. The resolver must call `hlua_load` with that `name` and return `HLUA_OK` on success or `HLUA_ERROR` otherwise. With no resolver installed, a missing name fails with `hlua: no script named '<name>'`.
 
 - **Name check first.** The resolver only sees names of 1 to 64 characters from `A-Z a-z 0-9 _ . -` with no `..`. Any other name fails with `hlua: no script named '<name>'` and the resolver is not called. The name comes from untrusted script code, so check it again in the resolver and load only from your own sources.
+- **Cost and cache.** Each resolver attempt is charged 1000 steps to the script that read the name. A name that failed is remembered by that script until the world's set of loaded scripts changes (a load or unload), so repeated reads of a missing name call the resolver once per change, not once per read. The cache lives in the caller's memory, one entry per distinct failing name.
 - **Failure text.** If the resolver does not return `HLUA_OK`, the script sees only `hlua: could not load script '<name>'`. Text you set with `hlua_seterror` stays with the host.
 - **Host side.** `hlua_lasterror` keeps the cause hlua recorded for its own limits, in brackets. For a chain where each script loads the next one and the nesting cap is reached, the host sees this (chunk name prefix included):
 
@@ -44,18 +45,77 @@ Values are copied between the two states. Only these results are defined:
 | table | deep copy with no metatable; nesting over 100 levels fails with `hlua: table nesting too deep` |
 | function | a proxy; calling it runs the original in its owner. A function always gives the same proxy, and a proxy sent back to its owner is the original function |
 | error values | arrive as strings; a non-string, non-number error becomes `(error object is a <type> value)` |
-| coroutine, userdata and other types | fails with `hlua: cannot pass a <type> value` (for example `thread`) |
+| coroutine (thread) | a proxy, a full userdata (`type` gives `userdata`). `coroutine.resume` and `coroutine.close` accept it and run in the owner, metered by the owner's budget; results, yields and errors come back with Lua's usual shape (`true, ...` / `false, err`), including an unloaded owner (the unloaded error below) and a spent budget. `coroutine.status` accepts it too; it never raises and runs no script code, so it costs the owner nothing and works with its budget spent; after the owner was unloaded it returns `dead`. Same identity and round-trip rules as functions. The host gets an `HLUA_THREAD` ref (`hlua_resume`, `hlua_costatus`) |
+| userdata and other types | fails with `hlua: cannot pass a <type> value` (for example `userdata`) |
 
 A proxy whose owner was unloaded fails with `hlua: called function's script was unloaded`. Calling it gives, for example, `user:1: hlua: called function's script was unloaded`.
 
+A proxy called inside a coroutine may yield: when the called function (or anything it calls, in any script) runs `coroutine.yield`, the caller's coroutine suspends as with a plain Lua call, and resuming it resumes the callee with the resume values. Each resume is a new entry into the callee's script, so its `steps_per_call` limit applies per resume. While suspended the callee is not running: it can be unloaded, and resuming then fails with the unloaded error above. Closing the caller's coroutine runs the callee's `__close` handlers, and so does a resume that fails before the callee runs (an uncopyable resume value, an exhausted frame budget: then at the next `hlua_world_tick`). After a kill they don't run. Each script keeps a few finished callee threads for reuse, so frequent calls from coroutines don't create a thread each. A callee thread that was ever passed to another script (`coroutine.running()` inside the callee) is not reused, so that script's proxy can never reach a later call. Outside a coroutine a yield fails as in plain Lua (`attempt to yield from outside a coroutine`).
+
+## Restricting exports
+
+By default every script can read every other script's exports. Two policy bits and one script-side table narrow that. The host is trusted and is never blocked: `hlua_call` always works.
+
+- `HLUA_NOEXPORT` (`0x20000` in `hlua_Policy.libs`, fixed at load): no other script can read this script's exports. Each read through `scripts.<name>` checks the bit, so a view a script cached earlier is blocked too. Error: `hlua: script '<target>' does not export to other scripts`.
+- `HLUA_NOIMPORT` (`0x40000`, fixed at load): this script cannot read `scripts.<other>`. The check runs before the lookup, so the resolver never runs for it. `scripts.<own name>` and exporting still work. Error: `hlua: script '<me>' may not use other scripts' exports`.
+- `trustedonly`: every script has an empty global table `trustedonly`, next to `exports`. Set `trustedonly.<key> = true` and `exports.<key>` cannot be read through `scripts.<name>.<key>` by scripts loaded without `HLUA_LIB_TRUSTED`. Error: `hlua: export '<key>' of '<name>' is for trusted scripts only`.
+
+Details of `trustedonly`:
+
+- It is per top-level export key, and the script can change it at runtime. A value of `nil` or `false` allows the key again.
+- It is checked with raw gets: metatables on `trustedonly` or `exports` do not run.
+- Trusted scripts (loaded with `HLUA_LIB_TRUSTED`) and the host are not affected, and a script reads its own exports freely.
+- Once a trusted script has read a value it can pass it on to an untrusted one; `trustedonly` guards the read, not what the reader does next.
+
+See the recipes in [sandboxing.md](sandboxing.md#granular-export-control) for `HLUA_NOEXPORT` and `HLUA_NOIMPORT`. None of the bits is in `HLUA_LIBS_SAFE` or `HLUA_LIBS_ALL`, so existing scripts behave as before.
+
+### Example: trustedonly
+
+`bank` marks `balance` as trusted-only. `mods` (safe) and `core` (trusted) have the same code that reads `bank`.
+
+**Test:** `doc_example_c_exports_trustedonly`
+
+```c
+const char *bank =
+  "trustedonly.balance = true\n"
+  "exports.name = function() return 'bank' end\n"
+  "exports.balance = function() return 'balance 100' end\n";
+const char *reader =
+  "exports.name = function() return scripts.bank.name() end\n"
+  "exports.balance = function() return scripts.bank.balance() end\n";
+
+load_script(w, "bank", bank, NULL);
+hlua_Script mods = load_script(w, "mods", reader, NULL);
+hlua_Policy core_policy = { HLUA_LIBS_ALL, 0, 0, 0 };
+hlua_Script core = load_script(w, "core", reader, &core_policy);
+
+call_text(w, mods, "name");
+call_text(w, mods, "balance");
+call_text(w, core, "balance");
+```
+
+Output:
+
+```text
+name -> bank
+balance -> error: hlua: export 'balance' of 'bank' is for trusted scripts only
+balance -> balance 100
+```
+
 ## Examples
 
-In every snippet `w` is a world from `hlua_world_new()`. `load_script` and `call_text` are two small helpers: the first calls `hlua_load`, the second calls an export with no arguments and prints the string it returns, or the error.
+In every snippet `w` is a world from `hlua_world_new()`. `load_script` and `call_text` are two small helpers in the setup block: the first calls `hlua_load`, the second calls an export with no arguments and prints the string it returns, or the error.
+
+**Setup:** used by the C snippets on this page (the complete programs have their own)
 
 ```c
 #include <stdio.h>
 #include <string.h>
 #include "hlua.h"
+
+static hlua_World *w;
+static void docex_begin(void) { w = hlua_world_new(); }
+static void docex_end(void) { hlua_world_free(w); }
 
 /* Loads a script and returns its id, or 0 on failure. */
 static hlua_Script load_script(hlua_World *w, const char *name, const char *code,
@@ -77,7 +137,7 @@ static void call_text(hlua_World *w, hlua_Script s, const char *name) {
 }
 ```
 
-The snippets were compiled and run; the output shown is what they print. Error texts that come from a script carry a `name:line:` prefix, as in Lua.
+Every example marked **Test:** is compiled and run by the test suite, and the output shown is what it prints. Error texts that come from a script carry a `name:line:` prefix, as in Lua.
 
 ### One script reads another script's exports
 
@@ -117,6 +177,8 @@ static const char *shop_code =
 
 Load both scripts and call `shop.buy` twice. The second call sees the first call's state, because `inventory` is one script with one state.
 
+**Test:** `doc_example_c_exports_shared_state`
+
 ```c
 load_script(w, "inventory", inventory_code, NULL);
 hlua_Script shop = load_script(w, "shop", shop_code, NULL);
@@ -136,7 +198,10 @@ buy -> sword count: 2
 
 A script cannot write to `scripts` or to another script's exports. Reading your own name gives your own `exports` table.
 
+**Test:** `doc_example_c_exports_readonly`
+
 ```c
+const char *inventory_code = "exports.add = function() return 1 end\n";
 const char *player_code =
   "exports.inv = function()\n"
   "  local ok, err = pcall(function() scripts.inventory.x = 1 end)\n"
@@ -167,6 +232,8 @@ own -> true
 ### Missing scripts
 
 With no resolver installed, a name that is not loaded fails with `hlua: no script named '<name>'`.
+
+**Test:** `doc_example_c_exports_missing_script`
 
 ```c
 const char *code =
@@ -204,6 +271,8 @@ static int resolver(void *ud, hlua_World *w, const char *name) {
 ```
 
 The `player` script uses three names. `boss` is loaded by the resolver. `ghost` is a valid name the resolver refuses, so the script sees only the generic text. `../secret` is not a valid name, so the resolver is never called.
+
+**Test:** `doc_example_c_exports_resolver_boss`
 
 ```c
 const char *code =
@@ -266,6 +335,8 @@ end
 ```
 
 The resolver maps `<mod>` to `mods/<mod>/<mod>.lua` and `<mod>.<file>` to `mods/<mod>/<file>.lua`. It checks the name first and accepts one or two segments made only of `A-Z a-z 0-9 _`; names come from untrusted mod scripts, so this blocks path traversal out of `mods/`. A bad name or a missing file gives no script, and the script sees `could not load script`. Mods load with the safe policy. Run the program from the folder that contains `mods/`.
+
+**Test:** `doc_example_c_exports_mods_folder`
 
 ```c
 #include <stdio.h>
@@ -344,42 +415,68 @@ bad2 -> game:9: hlua: could not load script 'shop.a.b'
 
 ### Values that cross between scripts
 
-A table comes back as a deep copy with no metatable. A coroutine cannot cross at all.
+A table comes back as a deep copy with no metatable. A coroutine comes back as a proxy that the coroutine library accepts. This is a complete program; it has its own two small helpers.
+
+**Test:** `doc_example_c_exports_values_cross`
 
 ```c
-const char *stats_code =
-  "exports.stats = function()\n"
-  "  return setmetatable({hp = 10}, {__index = function() return 9 end})\n"
-  "end\n"
-  "exports.thread = function() return coroutine.create(function() end) end\n";
+#include <stdio.h>
+#include <string.h>
+#include "hlua.h"
 
-const char *player_code =
-  "exports.table = function()\n"
-  "  local t = scripts.stats.stats()\n"
-  "  return 'hp=' .. t.hp .. ' other=' .. tostring(t.other) .. ' meta=' .. tostring(getmetatable(t))\n"
-  "end\n"
-  "exports.thread = function()\n"
-  "  local ok, err = pcall(scripts.stats.thread)\n"
-  "  return err\n"
-  "end\n";
+static hlua_Script load_script(hlua_World *w, const char *name, const char *code) {
+  return hlua_load(w, name, code, strlen(code), NULL);
+}
 
-load_script(w, "stats", stats_code, NULL);
-hlua_Script player = load_script(w, "player", player_code, NULL);
+static void call_text(hlua_World *w, hlua_Script s, const char *name) {
+  hlua_Value out[1];
+  int32_t n = 0;
+  if (hlua_call(w, s, name, NULL, 0, out, 1, &n) != HLUA_OK)
+    printf("%s -> error: %s\n", name, hlua_lasterror(w));
+  else
+    printf("%s -> %.*s\n", name, (int)out[0].len, out[0].str);
+}
 
-call_text(w, player, "table");
-call_text(w, player, "thread");
+int main(void) {
+  hlua_World *w = hlua_world_new();
+  const char *stats_code =
+    "exports.stats = function()\n"
+    "  return setmetatable({hp = 10}, {__index = function() return 9 end})\n"
+    "end\n"
+    "exports.thread = function() return coroutine.create(function() end) end\n";
+
+  const char *player_code =
+    "exports.table = function()\n"
+    "  local t = scripts.stats.stats()\n"
+    "  return 'hp=' .. t.hp .. ' other=' .. tostring(t.other) .. ' meta=' .. tostring(getmetatable(t))\n"
+    "end\n"
+    "exports.thread = function()\n"
+    "  local co = scripts.stats.thread()\n"
+    "  return type(co) .. ' ' .. coroutine.status(co) .. ' ' .. tostring(coroutine.resume(co)) .. ' ' .. coroutine.status(co)\n"
+    "end\n";
+
+  load_script(w, "stats", stats_code);
+  hlua_Script player = load_script(w, "player", player_code);
+
+  call_text(w, player, "table");
+  call_text(w, player, "thread");
+  hlua_world_free(w);
+  return 0;
+}
 ```
 
 Output:
 
 ```text
 table -> hp=10 other=nil meta=nil
-thread -> hlua: cannot pass a thread value
+thread -> userdata suspended true dead
 ```
 
 ### Unload and reload
 
 A view taken before `hlua_unload` fails until a script of that name is loaded again. The same view then reads the new exports.
+
+**Test:** `doc_example_c_exports_unload_reload`
 
 ```c
 const char *stats_code = "exports.level = function() return 1 end\n";
@@ -408,100 +505,96 @@ level -> error: player:2: hlua: no script named 'stats'
 level -> level 2
 ```
 
-### Example: events (subscribe through exports)
+### Example: events between scripts
 
-A script can offer an event by exporting `subscribe` and `unsubscribe`. A subscriber passes one of its own functions. The function arrives as a proxy, so the publisher calls it and it runs in the subscriber. No new API is needed.
+Scripts with `HLUA_LIB_EVENTS` (part of `HLUA_LIBS_SAFE`) can fire events at each other with the built-in globals, with no exports and no host callbacks. Subscribers use `subscribe(event, handler)`; a handler is `function(e, source)`, may change the event with `event_set(key, value)` (only fields the firer lists as writable; here `price`) and cancels it with `return false`. The details are in [callbacks and refs, section 6](callbacks-and-refs.md#6-events-subscribers-can-change-or-cancel).
 
 ```lua
--- shop (publisher)
-local handlers = {}
-function exports.subscribe(fn) handlers[#handlers + 1] = fn end
-function exports.unsubscribe(fn)
-  for i, h in ipairs(handlers) do if h == fn then table.remove(handlers, i) return end end
-end
-function exports.count() return #handlers end
-function exports.buy(playerId, itemId)
-  for i = #handlers, 1, -1 do
-    local ok, err = pcall(handlers[i], playerId, itemId)
-    if not ok and tostring(err):find("script was unloaded", 1, true) then table.remove(handlers, i) end
-  end
+-- shop.lua
+exports.buy = function(player, item, price)
+  local ok, e, failed = fire("bought", { player = player, item = item, price = price }, { "price" })
+  return (ok and "price " .. e.price or "cancelled") .. ", failed " .. failed
 end
 
--- quests (subscriber)
-function exports.onItemBought(playerId, itemId) last = playerId .. " bought " .. itemId end
-function exports.last() return last end
-function exports.stop() scripts.shop.unsubscribe(exports.onItemBought) end
-scripts.shop.subscribe(exports.onItemBought)
+-- bad.lua
+subscribe("bought", function() error("boom") end)
+
+-- discount.lua
+subscribe("bought", function(e)
+  if e.item == "sword" then e.price = event_set("price", e.price // 2) end
+end)
+
+-- guard.lua
+subscribe("bought", function(e)
+  if e.player == "mallory" then return false end
+end)
+
+-- quests.lua
+local last
+local function on_bought(e) last = e.player .. " bought " .. e.item end
+subscribe("bought", on_bought)
+exports.last = function() return last end
+exports.stop = function() return unsubscribe("bought", on_bought) end
 ```
 
-`bad` is a second subscriber whose handler always errors. The host publishes with `shop.buy`, then unsubscribes `quests` and unloads `bad`:
+Handlers run in load order: `bad`, `discount` (halves the price of a sword), `guard` (cancels `mallory`'s purchases), `quests`. The host buys, then unsubscribes `quests` and unloads `bad`:
+
+**Test:** `doc_example_c_exports_events`
 
 ```c
 #include <stdio.h>
 #include <string.h>
 #include "hlua.h"
 
-static const char *shop_code =
-  "local handlers = {}\n"
-  "function exports.subscribe(fn) handlers[#handlers + 1] = fn end\n"
-  "function exports.unsubscribe(fn)\n"
-  "  for i, h in ipairs(handlers) do if h == fn then table.remove(handlers, i) return end end\n"
-  "end\n"
-  "function exports.count() return #handlers end\n"
-  "function exports.buy(playerId, itemId)\n"
-  "  for i = #handlers, 1, -1 do\n"
-  "    local ok, err = pcall(handlers[i], playerId, itemId)\n"
-  "    if not ok and tostring(err):find(\"script was unloaded\", 1, true) then table.remove(handlers, i) end\n"
-  "  end\n"
-  "end\n";
+static hlua_Script load_file(hlua_World *w, const char *path) {
+  char buf[4096];
+  FILE *f = fopen(path, "rb");
+  size_t n;
 
-static const char *quests_code =
-  "function exports.onItemBought(playerId, itemId) last = playerId .. \" bought \" .. itemId end\n"
-  "function exports.last() return last end\n"
-  "function exports.stop() scripts.shop.unsubscribe(exports.onItemBought) end\n"
-  "scripts.shop.subscribe(exports.onItemBought)\n";
-
-static const char *bad_code =
-  "function exports.onItemBought() error(\"boom\") end\n"
-  "scripts.shop.subscribe(exports.onItemBought)\n";
-
-static hlua_Script load_script(hlua_World *w, const char *name, const char *code) {
-  hlua_Policy safe = {HLUA_LIBS_SAFE, 0, 0, 0};
-  return hlua_load(w, name, code, strlen(code), &safe);
+  if (!f) return 0;
+  n = fread(buf, 1, sizeof buf, f);
+  fclose(f);
+  return hlua_load(w, path, buf, n, NULL);
 }
 
-/* Calls an export and prints its string or integer result. */
+/* Calls an export and prints its string or boolean result. */
 static void show(hlua_World *w, hlua_Script s, const char *label, const char *name) {
   hlua_Value out[1];
   int32_t n = 0;
   if (hlua_call(w, s, name, NULL, 0, out, 1, &n) != HLUA_OK) printf("%s: error: %s\n", label, hlua_lasterror(w));
   else if (n == 1 && out[0].type == HLUA_STRING) printf("%s: %.*s\n", label, (int)out[0].len, out[0].str);
-  else if (n == 1 && out[0].type == HLUA_INTEGER) printf("%s: %d\n", label, (int)out[0].integer);
+  else if (n == 1 && out[0].type == HLUA_BOOLEAN) printf("%s: %s\n", label, out[0].boolean ? "true" : "false");
 }
 
-static void buy(hlua_World *w, hlua_Script shop, const char *player, const char *item) {
-  hlua_Value args[2] = {{HLUA_STRING}, {HLUA_STRING}};
+static void buy(hlua_World *w, hlua_Script shop, const char *player, const char *item, int price) {
+  hlua_Value args[3] = {{HLUA_STRING}, {HLUA_STRING}, {HLUA_INTEGER}}, out[1];
+  int32_t n = 0;
   args[0].str = player; args[0].len = strlen(player);
   args[1].str = item;   args[1].len = strlen(item);
-  hlua_call(w, shop, "buy", args, 2, NULL, 0, NULL);
+  args[2].integer = price;
+  if (hlua_call(w, shop, "buy", args, 3, out, 1, &n) == HLUA_OK && n == 1)
+    printf("%s buys %s: %.*s\n", player, item, (int)out[0].len, out[0].str);
 }
 
 int main(void) {
   hlua_World *w = hlua_world_new();
-  hlua_Script shop = load_script(w, "shop", shop_code);
-  hlua_Script quests = load_script(w, "quests", quests_code);
-  hlua_Script bad = load_script(w, "bad", bad_code);
+  hlua_Script shop = load_file(w, "shop.lua");
+  hlua_Script bad = load_file(w, "bad.lua");
+  hlua_Script quests;
+  load_file(w, "discount.lua");
+  load_file(w, "guard.lua");
+  quests = load_file(w, "quests.lua");
 
-  buy(w, shop, "ann", "sword");          /* bad runs first and fails; quests still runs */
+  buy(w, shop, "ann", "sword", 10);      /* bad fails, discount halves the price */
+  buy(w, shop, "mallory", "axe", 8);     /* guard cancels: quests never runs */
   show(w, quests, "quests saw", "last");
-  show(w, shop, "subscribers", "count");
 
-  hlua_call(w, quests, "stop", NULL, 0, NULL, 0, NULL);  /* quests unsubscribes its own function */
-  show(w, shop, "subscribers", "count");
+  show(w, quests, "quests stops", "stop");
+  buy(w, shop, "bob", "axe", 8);         /* quests no longer receives the event */
+  show(w, quests, "quests saw", "last");
 
-  hlua_unload(w, bad);                   /* its handler is dropped on the next buy */
-  buy(w, shop, "bob", "axe");
-  show(w, shop, "subscribers", "count");
+  hlua_unload(w, bad);                   /* an unloaded script's handlers are gone */
+  buy(w, shop, "carol", "axe", 8);
 
   hlua_world_free(w);
   return 0;
@@ -511,17 +604,20 @@ int main(void) {
 Output:
 
 ```text
+ann buys sword: price 5, failed 1
+mallory buys axe: cancelled, failed 1
 quests saw: ann bought sword
-subscribers: 2
-subscribers: 1
-subscribers: 0
+quests stops: true
+bob buys axe: price 8, failed 1
+quests saw: ann bought sword
+carol buys axe: price 8, failed 0
 ```
 
 What to rely on:
 
-- **Identity.** The same function always gives the same proxy, so `unsubscribe(exports.onItemBought)` matches what `subscribe` stored.
-- **Copied arguments.** Strings, numbers and booleans are copied into the subscriber; tables are deep copies, so a handler cannot change the publisher's data.
-- **The subscriber pays.** A handler runs in the subscriber's state, so its memory and step budget are the subscriber's. A looping handler fails in its own script and the publisher goes on. It sets its own globals; the publisher cannot see them (`last` above exists only in `quests`).
-- **pcall isolation.** A handler that errors does not stop the other handlers or the `buy` call. It stays subscribed.
-- **Unloaded subscribers.** Calling a proxy whose script was unloaded fails with `script was unloaded`; the publisher above drops it on that error.
-- **Depth limit.** Handlers that publish again nest through cross-script calls, which share one call-depth budget (`hlua: call depth exceeded`).
+- **Copied fields.** The fields table is copied into each handler: strings, numbers and booleans by value, tables as deep copies, so assigning to `e` in a handler never reaches the firer. Changes go through `event_set`, limited to the fields the firer lists as writable (`price`), with the same Lua type.
+- **Modify and cancel.** `event_set` changes the event for later handlers and for the firer (`discount` makes the sword cost 5; `fire` returns the final fields). A handler that returns `false` stops the later handlers (`quests` never sees `mallory`) and `fire` returns `false` as its first result.
+- **Isolation.** A handler that errors does not stop the others or the `buy` call; `fire`'s third result counts the failures (`bad`: 1).
+- **Who pays.** A handler runs in the subscriber's state, so its memory and step budget are the subscriber's. A looping handler fails in its own script and the firer goes on. The firer pays for copying the fields.
+- **Unloading.** An unloaded script's handlers are gone, and `unsubscribe(event, handler)` removes one handler of the script that calls it (`true` if it was subscribed).
+- **Source.** `source` is the name of the firing script (`"host"` for `hlua_fire`). Events nest at most 8 deep (`hlua: events nested too deeply`).

@@ -1,11 +1,13 @@
 //! Safe Rust bindings to hlua. Every type holds an `Rc`, so a world stays on one thread.
 mod callback;
+mod coroutine;
 mod ffi;
 mod table;
 mod value;
 
-pub use callback::CallbackReturn;
-pub use value::{Bytes, FromLua, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Table, Value};
+pub use callback::{CallbackReturn, Yield};
+pub use coroutine::{CoStatus, Resumed};
+pub use value::{Bytes, Coroutine, FromLua, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Table, Value};
 
 use std::ffi::{c_char, CStr, CString};
 use std::fmt;
@@ -48,9 +50,15 @@ impl Libs {
     pub const STRING: Libs = Libs(0x80);
     pub const TABLE: Libs = Libs(0x100);
     pub const UTF8: Libs = Libs(0x200);
+    /// Globals subscribe/unsubscribe/event_set/fire (built-in events).
+    pub const EVENTS: Libs = Libs(0x400);
     pub const TRUSTED: Libs = Libs(0x10000);
-    pub const SAFE: Libs = Libs(0x1 | 0x4 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200);
-    pub const ALL: Libs = Libs(0x3FF | 0x10000);
+    /// Other scripts cannot read this script's exports (the host still can).
+    pub const NOEXPORT: Libs = Libs(0x20000);
+    /// This script cannot read other scripts' exports.
+    pub const NOIMPORT: Libs = Libs(0x40000);
+    pub const SAFE: Libs = Libs(0x1 | 0x4 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400);
+    pub const ALL: Libs = Libs(0x7FF | 0x10000);
     pub fn bits(self) -> u32 {
         self.0
     }
@@ -96,6 +104,8 @@ struct Inner {
     retired: RefCell<Vec<Box<dyn Any>>>,                                // registrations/resolvers replaced while a callback ran
     resolver: RefCell<Option<Box<callback::Resolver>>>,
     pending: RefCell<Vec<Value>>,                                      // the last callback's results, until hlua copied them
+    callers: RefCell<HashMap<ffi::hlua_Script, (u64, u64)>>,              // per calling script: (elements, bytes) used by its typed callbacks
+    active: Cell<Option<ffi::hlua_Script>>,                                // script whose callback is running (conv holds its counts)
     conv: Cell<(u32, u64, u64)>,                                       // table conversion: (nesting, elements, string bytes)
 }
 
@@ -127,6 +137,8 @@ impl World {
             retired: RefCell::new(Vec::new()),
             resolver: RefCell::new(None),
             pending: RefCell::new(Vec::new()),
+            callers: RefCell::new(HashMap::new()),
+            active: Cell::new(None),
             conv: Cell::new((0, 0, 0)),
         }))
     }
@@ -141,6 +153,7 @@ impl World {
         let d = &self.0.depth;
         let (n, _, _) = self.0.conv.get();
         if d.get() == 0 && n == 0 {
+            self.0.callers.borrow_mut().clear();
             self.0.conv.set((0, 0, 0)); // outermost host entry, not a get inside a host-side conversion: new budget
         }
         d.set(d.get() + 1);
@@ -186,9 +199,50 @@ impl World {
         Ok(Script { world: self.clone(), id, name })
     }
 
+    /// The loaded script called `name`, or `None` (also while it is still loading). Never calls the resolver.
+    pub fn script(&self, name: &str) -> Option<Script> {
+        let cname = cstr(name).ok()?; // a name with a NUL cannot be loaded
+        // SAFETY: cname is NUL-terminated; hlua_script runs no Lua.
+        let id = unsafe { ffi::hlua_script(self.ptr(), cname.as_ptr()) };
+        (id != 0).then(|| Script { world: self.clone(), id, name: name.to_string() })
+    }
+
+    /// Caps the host state's memory in bytes (0 = unlimited). Copies into it fail with "not enough memory".
+    pub fn set_host_memory_limit(&self, bytes: u64) -> Result<()> {
+        let p = Policy { memory: bytes, ..Policy::safe() }.raw();
+        // SAFETY: the world is live and p outlives the call; id 0 is the host state.
+        self.check(unsafe { ffi::hlua_policy(self.ptr(), 0, &p) })
+    }
+    /// Bytes the host state currently uses.
+    pub fn host_memory_used(&self) -> Result<u64> {
+        let (mut memory, mut steps) = (0, 0);
+        // SAFETY: both out-pointers are valid for the call.
+        self.check(unsafe { ffi::hlua_usage(self.ptr(), 0, &mut memory, &mut steps) })?;
+        Ok(memory)
+    }
+
+    /// Host refs (tables, functions) minted in this world and not yet released: a leak counter.
+    pub fn live_refs(&self) -> u64 {
+        // SAFETY: the world is live; the call cannot fail or run Lua.
+        unsafe { ffi::hlua_liverefs(self.ptr()) }
+    }
+
     pub fn tick(&self) {
         // SAFETY: the world is live.
         self.enter(|| unsafe { ffi::hlua_world_tick(self.ptr()) })
+    }
+
+    /// Runs every handler subscribed to `event` with a copy of `fields`; handlers may change only the `writable` keys, and the result is written back into `fields`.
+    pub fn fire(&self, event: &str, fields: &Table, writable: &[&str]) -> Result<Fired> {
+        value::same_world(&fields.0, self)?;
+        let ev = cstr(event)?;
+        let names = writable.iter().map(|s| cstr(s)).collect::<Result<Vec<_>>>()?;
+        let ptrs: Vec<*const c_char> = names.iter().map(|c| c.as_ptr()).collect();
+        let (mut cancelled, mut failed) = (0, 0);
+        // SAFETY: ev and every name are NUL-terminated and outlive the call; ptrs has writable.len() entries; the out-pointers are valid.
+        let rc = self.enter(|| unsafe { ffi::hlua_fire(self.ptr(), ev.as_ptr(), fields.0.id, ptrs.as_ptr(), ptrs.len() as i32, &mut cancelled, &mut failed) });
+        self.check(rc)?;
+        Ok(Fired { cancelled: cancelled != 0, failed: failed as u32 })
     }
 }
 
@@ -196,6 +250,13 @@ impl Default for World {
     fn default() -> World {
         World::new()
     }
+}
+
+/// Outcome of `World::fire`: whether a handler cancelled the event, and how many handlers errored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fired {
+    pub cancelled: bool,
+    pub failed: u32,
 }
 
 #[derive(Clone)]
@@ -239,6 +300,12 @@ impl Script {
         // SAFETY: both out-pointers are valid for the call.
         self.world.check(unsafe { ffi::hlua_usage(self.world.ptr(), self.id, &mut memory, &mut steps_this_frame) })?;
         Ok(Usage { memory, steps_this_frame })
+    }
+    /// Runs a full garbage collection in this script. Errors while the script is running.
+    pub fn collect_garbage(&self) -> Result<()> {
+        let w = &self.world;
+        // SAFETY: the world is live; finalizers may run callbacks, so it goes through enter.
+        w.check(w.enter(|| unsafe { ffi::hlua_collect(w.ptr(), self.id) }))
     }
     pub fn unload(self) -> Result<()> {
         // SAFETY: the world is live.

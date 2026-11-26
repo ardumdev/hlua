@@ -2,7 +2,7 @@
 
 This page adds the `hlua` crate to a project, builds and tests it, and runs a first script. It then documents the crate root API: `Error`, `Result`, `Libs`, `Policy`, `Usage`, `World` and `Script`. Values and tables, and host callbacks, have their own pages.
 
-**See also:** [values-and-tables.md](values-and-tables.md), [callbacks.md](callbacks.md), [exports.md](exports.md), [../c/sandboxing.md](../c/sandboxing.md) (policy in depth), [../README.md](../README.md) (index).
+**See also:** [values-and-tables.md](values-and-tables.md), [callbacks.md](callbacks.md), [exports.md](exports.md), [sandboxing.md](sandboxing.md) (libraries, memory and step budgets), [../c/sandboxing.md](../c/sandboxing.md) (policy internals), [plain Lua](plain-lua.md) · [../README.md](../README.md) (index).
 
 ## Requirements and build
 
@@ -36,6 +36,7 @@ This includes `tests/sandbox.rs`, which runs the shared sandbox attack scenario 
 
 This loads a one-line script and calls its `add` function. The type you ask for (`i64`) tells `call` how to convert the result.
 
+**Test:** `doc_example_rust_readme_quick_start`
 ```rust
 use hlua::{Policy, World};
 
@@ -72,6 +73,7 @@ Messages from Lua keep their Lua text, and load errors name the chunk. Errors ra
 
 A load error names the chunk, and a bad name is refused by the crate:
 
+**Test:** `doc_example_rust_readme_error_and_result`
 ```rust
 use hlua::{Policy, World};
 
@@ -101,6 +103,7 @@ bad name: hlua: string contains NUL
 
 An error raised inside Lua, or a missing export, comes back from `call` as an `Err`:
 
+**Test:** `doc_example_rust_readme_error_kinds`
 ```rust
 use hlua::{Policy, World};
 
@@ -149,14 +152,18 @@ missing export: no export 'flee'
 | `STRING` | `0x080` | string |
 | `TABLE` | `0x100` | table |
 | `UTF8` | `0x200` | utf8 |
+| `EVENTS` | `0x400` | `subscribe`, `unsubscribe`, `event_set`, `fire`; see [callbacks](callbacks.md#events-subscribers-can-change-or-cancel) |
 | `TRUSTED` | `0x10000` | open the libraries unmodified |
-| `SAFE` | `0x3E5` | BASE, COROUTINE, MATH, OS, STRING, TABLE, UTF8 |
-| `ALL` | `0x103FF` | every library, plus TRUSTED |
+| `NOEXPORT` | `0x20000` | other scripts cannot read this script's exports; see [exports](exports.md#restricting-exports) |
+| `NOIMPORT` | `0x40000` | this script cannot read other scripts' exports; see [exports](exports.md#restricting-exports) |
+| `SAFE` | `0x7E5` | BASE, COROUTINE, MATH, OS, STRING, TABLE, UTF8, EVENTS |
+| `ALL` | `0x107FF` | every library, plus TRUSTED |
 
 Without `TRUSTED`, the `PACKAGE`, `DEBUG` and `IO` bits are ignored: those libraries are never opened. `World::load` reads `libs` once. `Script::set_limits` ignores it.
 
 Asking for `DEBUG` without `TRUSTED` does nothing, so only the trusted script has `debug`:
 
+**Test:** `doc_example_rust_readme_libs`
 ```rust
 use hlua::{Libs, Policy, World};
 
@@ -194,10 +201,11 @@ trusted has debug: true
 | `steps_per_frame: u64` | VM steps per frame. `World::tick` refills it. |
 | `steps_per_call: u64` | VM steps per entry into the script. |
 
-A limit of `0` means unlimited. `Policy::safe()` is `Libs::SAFE` with all limits `0`. `Policy::trusted()` is `Libs::ALL` with all limits `0`. Build a custom policy with struct update syntax, as in the examples on this page. For what each limit enforces, see [../c/sandboxing.md](../c/sandboxing.md).
+A limit of `0` means unlimited. `Policy::safe()` is `Libs::SAFE` with all limits `0`. `Policy::trusted()` is `Libs::ALL` with all limits `0`. Build a custom policy with struct update syntax, as in the examples on this page. For every library flag, the budgets, the errors each limit gives and runnable examples, see [sandboxing.md](sandboxing.md); for internals, see [../c/sandboxing.md](../c/sandboxing.md).
 
 Stop a script that never returns with `steps_per_call`:
 
+**Test:** `doc_example_rust_readme_policy`
 ```rust
 use hlua::{Policy, World};
 
@@ -224,6 +232,7 @@ stopped: hlua: call step limit exceeded
 
 Cap the memory a script may hold with `memory`:
 
+**Test:** `doc_example_rust_readme_policy_limits`
 ```rust
 use hlua::{Policy, World};
 
@@ -267,13 +276,18 @@ stopped: not enough memory
 - `Clone` is cheap and shares the same world. Every clone sees the same scripts.
 - `World` is not `Send`. Use one world from one thread.
 - `load(&self, name, code, policy) -> Result<Script>` compiles `code` as a script called `name` under `policy`. It errors on a NUL byte in `name`, on a duplicate `name` in this world, and on a syntax error.
+- `script(&self, name) -> Option<Script>` returns the script loaded under `name`, or `None` if there is none, or it is still loading, or `name` has a NUL byte. It never calls the resolver, so it does not load anything. A handle from `script` works like one from `load`.
 - `tick(&self)` refills every script's `steps_per_frame`. Call it once per frame.
+- `set_host_memory_limit(&self, bytes: u64) -> Result<()>` caps the host state's memory (0 = unlimited, the default). Data copied into the host (callback arguments and results) fails with `not enough memory` once it would pass the cap. `host_memory_used(&self) -> Result<u64>` reports the bytes the host state holds now.
+- `live_refs(&self) -> u64` counts the references (tables, functions, coroutines) the host holds in this world that were not yet dropped. Use it to check that a loop does not leak: the number is the same before and after.
+- `fire(&self, event, fields: &Table, writable: &[&str]) -> Result<Fired>` runs the handlers scripts subscribed with `subscribe`; `Fired` has `cancelled: bool` and `failed: u32`. See [callbacks](callbacks.md#events-subscribers-can-change-or-cancel).
 - Also on `World`: `create_table`, `register`, `unregister` and `set_resolver`. They are documented in [values-and-tables.md](values-and-tables.md) and [callbacks.md](callbacks.md).
 
 Drop: the last `World` handle frees the C world and closes every script in it. A `Script`, `Table` or `Function` keeps the world alive.
 
 A clone shares the world, so a script name can be used only once across all clones:
 
+**Test:** `doc_example_rust_readme_world`
 ```rust
 use hlua::{Policy, World};
 
@@ -311,10 +325,12 @@ duplicate: script 'player.lua' already loaded
 - `set_limits(&self, policy) -> Result<()>` replaces the memory and step limits. `policy.libs` is ignored.
 - `remove(&self, path) -> Result<()>` removes the value at `path` from the script: one function such as `"os.time"`, or a whole library such as `"os"`.
 - `usage(&self) -> Result<Usage>` reports memory and steps.
+- `collect_garbage(&self) -> Result<()>` runs a full garbage collection in this script's Lua state, so `usage().memory` drops after the script lets go of big data. It errors with `unknown script` for an unloaded script and with `script is running` while the script is running, for example when called from one of its own callbacks.
 - `unload(self) -> Result<()>` unloads the script. It is refused while the script is running. Other clones of the same script then return errors.
 
 Read the name and the usage of a script:
 
+**Test:** `doc_example_rust_readme_script_load`
 ```rust
 use hlua::{Policy, World};
 
@@ -342,6 +358,7 @@ has run steps: true
 
 Change the limits of a script that is already loaded:
 
+**Test:** `doc_example_rust_readme_script_call`
 ```rust
 use hlua::{Policy, World};
 
@@ -368,6 +385,7 @@ stopped: hlua: call step limit exceeded
 
 Remove one library function from one script:
 
+**Test:** `doc_example_rust_readme_script_globals`
 ```rust
 use hlua::{Policy, World};
 
@@ -400,6 +418,7 @@ after: text.lua:1: attempt to call a nil value (field 'rep')
 
 Remove one function or a whole library:
 
+**Test:** `doc_example_rust_readme_script_exports`
 ```rust
 use hlua::{Policy, World};
 
@@ -430,8 +449,45 @@ os removed: nil nil
 Removing `string` only removes the global name: string methods such as `("x"):rep(3)` still work through the string metatable, so remove `string.rep` itself to stop those. A trusted script can also get a removed library back with `require`. To keep a whole library out from the start, leave it out of `Policy::libs`.
 
 
+Look a script up by name and collect its garbage:
+
+**Test:** `doc_example_rust_readme_script_errors`
+```rust
+use hlua::{Policy, World};
+
+fn main() -> hlua::Result<()> {
+    let world = World::new();
+    world.load(
+        "cache.lua",
+        "function exports.fill() t = {} for i = 1, 100000 do t[i] = {i} end end \
+         function exports.drop() t = nil end",
+        Policy::safe(),
+    )?;
+
+    // Find the script again by name. Unknown names give None.
+    let script = world.script("cache.lua").expect("loaded");
+    println!("missing: {}", world.script("other.lua").is_none());
+
+    script.call::<()>("fill", ())?;
+    let full = script.usage()?.memory;
+    script.call::<()>("drop", ())?;
+    script.collect_garbage()?;
+    println!("memory dropped: {}", script.usage()?.memory < full / 2);
+    Ok(())
+}
+```
+
+Output:
+
+```text
+missing: true
+memory dropped: true
+```
+
+
 After `unload`, other clones of the script return errors:
 
+**Test:** `doc_example_rust_readme_script_misc`
 ```rust
 use hlua::{Policy, World};
 
@@ -461,6 +517,7 @@ after unload: unknown script
 
 A host usually loads several scripts with different limits, calls them each frame, and ticks the world once per frame:
 
+**Test:** `doc_example_rust_readme_frame_loop`
 ```rust
 use hlua::{Policy, World};
 
@@ -501,7 +558,7 @@ frame 3: moved=1 filled=10 game steps>0: true
 
 ## Threads and stack
 
-- One thread per world. A world is never used from two threads at once.
+- One thread per world. A world is never used from two threads at once. `World` is `!Send`, so create it on the thread that uses it; different worlds run on different threads in parallel. See [coroutines-and-threads.md](coroutines-and-threads.md#threads).
 - Run Lua on a thread with at least 1 MB of stack. macOS secondary threads default to 512 KB, so spawn them with `std::thread::Builder::new().stack_size(1 << 20)`.
 - The crate builds the C sources with the profile's optimization level. In an unoptimized (debug) build the C code needs more stack: about 1.5 MB. See the stack note in [../../hlua.md](../../hlua.md). The default 2 MB of a Rust test thread is enough.
 - A callback that panics is rethrown to the host when the outermost call returns. The script sees only "callback failed".

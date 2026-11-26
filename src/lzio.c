@@ -21,6 +21,11 @@
 #include "lzio.h"
 
 
+#if !defined(LUAI_LOADSTEP)
+#define LUAI_LOADSTEP	8  /* hlua: input bytes per step charged */
+#endif
+
+
 int luaZ_fill (ZIO *z) {
   size_t size;
   lua_State *L = z->L;
@@ -30,6 +35,9 @@ int luaZ_fill (ZIO *z) {
   lua_lock(L);
   if (buff == NULL || size == 0)
     return EOZ;
+  /* hlua: charge the input read, so an endless reader or a huge chunk hits the step limits */
+  lua_countsteps(L, size / LUAI_LOADSTEP >= INT_MAX ? INT_MAX
+                       : (int)((size + LUAI_LOADSTEP - 1) / LUAI_LOADSTEP));
   z->n = size - 1;  /* discount char being returned */
   z->p = buff;
   return cast_uchar(*(z->p++));

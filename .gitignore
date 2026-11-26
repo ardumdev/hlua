@@ -17,6 +17,13 @@ tests/unity_hlua/Logs/
 tests/unity_hlua/UserSettings/
 tests/unity_hlua/Build/
 
-.claude/settings.local.json
+.claude/
+CLAUDE-SECURITY-*/
 linux-test/
 doc/.obsidian/
+doc/hlua/production.md
+
+# Local build/test leftovers
+build-*/
+Testing/
+__pycache__/

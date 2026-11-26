@@ -133,6 +133,34 @@ static void test_callee_pays(void) {
   CHECK(b1 - b0 < 1000);
 }
 
+/* the cost of copying arguments into the callee is charged to the caller */
+static void test_caller_pays_args(void) {
+  uint64_t a0, a1, b0, b1;
+  fresh("t = {} for i = 1, 65536 do t[i] = i end", "function f() end", NULL);
+  CHECK(share(B, "f", A, "f") == LUA_OK);
+  hlua_usage(w, sa, NULL, &a0);
+  hlua_usage(w, sb, NULL, &b0);
+  CHECK(run(A, "f(t)") == LUA_OK);
+  hlua_usage(w, sa, NULL, &a1);
+  hlua_usage(w, sb, NULL, &b1);
+  CHECK(a1 - a0 >= 8000);  /* ~1 MB copied / 64 per step, with slack */
+  CHECK(b1 - b0 < 1000);
+}
+
+/* a copy that fails partway (nesting past HB_MAXNEST) is still the caller's cost */
+static void test_caller_pays_failed_copy(void) {
+  uint64_t a0, a1, b0, b1;
+  fresh("t = {} for i = 1, 65536 do t[i] = i end deep = {} for i = 1, 110 do deep = {deep} end", "function f() end", NULL);
+  CHECK(share(B, "f", A, "f") == LUA_OK);
+  hlua_usage(w, sa, NULL, &a0);
+  hlua_usage(w, sb, NULL, &b0);
+  CHECK(run(A, "local ok = pcall(f, t, deep); assert(not ok)") == LUA_OK);
+  hlua_usage(w, sa, NULL, &a1);
+  hlua_usage(w, sb, NULL, &b1);
+  CHECK(a1 - a0 >= 8000);
+  CHECK(b1 - b0 < 1000);
+}
+
 static void test_unloaded(void) {
   fresh("function f() end", "", NULL);
   CHECK(share(A, "f", B, "f") == LUA_OK);
@@ -231,6 +259,70 @@ static void test_failed_load(void) {
   CHECK(sa != 0 && hlua_state(w, sa) != NULL);
 }
 
+/* F17: a reader that keeps making and dropping proxies of B's functions between ticks; allocation drives
+   its GC (the safe policy has no collectgarbage) */
+static const char churn_b[] = "function fn() end function gn() end exports.fn = fn exports.gn = gn";
+static const char churn_a[] = "for i = 1, 100000 do local f, g = scripts.B.fn, scripts.B.gn; f, g = nil, nil; local junk = {} end";
+
+/* B keeps one anchor per proxied object, however many proxies were made and dropped */
+static void test_proxy_churn_one_anchor(void) {
+  uint64_t m0, m1;
+  fresh("", churn_b, NULL);
+  hlua_world_tick(w);
+  CHECK(hlua_collect(w, sb) == HLUA_OK);
+  hlua_usage(w, sb, &m0, NULL);
+  CHECK(run(A, churn_a) == LUA_OK);
+  CHECK(hlua_collect(w, sb) == HLUA_OK);  /* live bytes: B's own garbage aside */
+  hlua_usage(w, sb, &m1, NULL);
+  CHECK(registry_refs(B, "fn") <= 1 && registry_refs(B, "gn") <= 1);
+  CHECK(m1 < m0 + 1024);
+  lua_gc(A, LUA_GCCOLLECT);
+  hlua_world_tick(w);
+  CHECK(registry_refs(B, "fn") == 0 && registry_refs(B, "gn") == 0);
+  CHECK(run(A, "assert(scripts.B.fn ~= nil)") == LUA_OK);  /* still proxied after the release */
+}
+
+/* the same churn queues one release entry per object, not one per dropped proxy */
+static void test_release_queue_bounded(void) {
+  fresh("", churn_b, NULL);
+  hlua_world_tick(w);
+  CHECK(run(A, churn_a) == LUA_OK);
+  lua_gc(A, LUA_GCCOLLECT);
+  CHECK(w->npending <= 2);
+  hlua_world_tick(w);
+  CHECK(w->npending == 0);
+}
+
+/* more distinct objects than the queue index's first capacity (64): it rehashes, and after each tick its
+   slots point at released entries; churn coalesces into at most one entry per object */
+static int registry_fns(lua_State *L) {
+  int n = 0;
+  lua_pushnil(L);
+  while (lua_next(L, LUA_REGISTRYINDEX)) {
+    n += lua_type(L, -1) == LUA_TFUNCTION;
+    lua_pop(L, 1);
+  }
+  return n;
+}
+
+static void test_release_queue_many_objects(void) {
+  static const char cb[] = "local t = {} for i = 1, 200 do t[i] = function() return i end end exports.t = t";
+  static const char ca[] = "for i = 1, 20 do local t = scripts.B.t; t = nil; local junk = {} end";
+  int r, base;
+  fresh("", cb, NULL);
+  hlua_world_tick(w);
+  base = registry_fns(B);
+  for (r = 0; r < 5; r++) {
+    CHECK(run(A, ca) == LUA_OK);
+    lua_gc(A, LUA_GCCOLLECT);
+    CHECK(w->npending <= 200);
+    CHECK(registry_fns(B) == base + 200);  /* one anchor per object, held until the tick */
+    hlua_world_tick(w);
+    CHECK(w->npending == 0);
+  }
+  CHECK(registry_fns(B) == base);
+}
+
 int main(void) {
   MT_RUN(test_call);
   MT_RUN(test_host_function);
@@ -241,12 +333,17 @@ int main(void) {
   MT_RUN(test_cstack_coroutine);
   MT_RUN(test_cstack_nested);
   MT_RUN(test_callee_pays);
+  MT_RUN(test_caller_pays_args);
+  MT_RUN(test_caller_pays_failed_copy);
   MT_RUN(test_unloaded);
   MT_RUN(test_release);
   MT_RUN(test_third_script);
   MT_RUN(test_shared_arg_map);
   MT_RUN(test_loading_not_host);
   MT_RUN(test_failed_load);
+  MT_RUN(test_proxy_churn_one_anchor);
+  MT_RUN(test_release_queue_bounded);
+  MT_RUN(test_release_queue_many_objects);
   hlua_world_free(w);
   return MT_DONE();
 }

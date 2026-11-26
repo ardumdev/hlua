@@ -10,10 +10,11 @@ namespace Hlua
     {
         internal IntPtr Handle;
         readonly int _owner = Environment.CurrentManagedThreadId;
-        internal readonly ConcurrentQueue<uint> Dead = new ConcurrentQueue<uint>(); // refs of finalized tables/functions
+        internal readonly ConcurrentQueue<ulong> Dead = new ConcurrentQueue<ulong>(); // refs of finalized tables/functions
         internal int Depth;            // callbacks running now
         internal Exception? Pending;   // non-LuaException from a callback, rethrown by the outermost call
-        internal readonly Values.Budget Budget = new Values.Budget(); // conversion cap for one outermost entry
+        readonly Dictionary<uint, Values.Budget> _budgets = new Dictionary<uint, Values.Budget>(); // conversion cap per calling script (0 = host) for one outermost entry
+        internal Values.Budget BudgetFor(uint caller) => _budgets.TryGetValue(caller, out var b) ? b : _budgets[caller] = new Values.Budget();
         internal readonly List<IntPtr> ResultStrings = new List<IntPtr>();
         readonly Dictionary<uint, LuaScript> _scripts = new Dictionary<uint, LuaScript>();
         readonly Dictionary<(uint Script, string Name), GCHandle> _callbacks = new Dictionary<(uint, string), GCHandle>();
@@ -30,7 +31,7 @@ namespace Hlua
             if (Handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(LuaWorld));
             if (Environment.CurrentManagedThreadId != _owner) throw new InvalidOperationException("LuaWorld used from another thread");
             while (Dead.TryDequeue(out var r)) Native.hlua_release(Handle, r);
-            if (Depth == 0) { foreach (var g in _retired) g.Free(); _retired.Clear(); Pending = null; Budget.Reset(); } // outermost entry: drop a stale failure, new conversion budget
+            if (Depth == 0) { foreach (var g in _retired) g.Free(); _retired.Clear(); Pending = null; foreach (var b in _budgets.Values) b.Reset(); } // outermost entry: drop a stale failure, new conversion budget
             return Handle;
         }
 
@@ -69,6 +70,34 @@ namespace Hlua
             if (rc != 0) { g.Free(); throw Error(); } // an old handle stays tracked: hlua may have kept it alive (bad name)
             if (_callbacks.TryGetValue((script, name), out var old)) _retired.Add(old);
             _callbacks[(script, name)] = g;
+        }
+
+        /// <summary>Runs the handlers that scripts (loaded with LuaLibs.Events) subscribed to eventName, as handler(e, "host"). fields (null = none) is updated in place with the values handlers change via event_set, limited to the names in writable. A handler returning false cancels; a handler error only counts in Failed.</summary>
+        public unsafe LuaFireResult Fire(string eventName, LuaTable? fields, params string[] writable)
+        {
+            var h = Check();
+            var ev = Native.Utf8Z(eventName, nameof(eventName));
+            var rf = fields == null ? 0 : Values.Own(this, fields.World, fields.Ref);
+            writable ??= Array.Empty<string>();
+            var names = new IntPtr[writable.Length];
+            int cancelled = 0, failed = 0, rc;
+            try
+            {
+                for (int i = 0; i < names.Length; i++)
+                {
+                    var b = Native.Utf8Z(writable[i], "writable name");
+                    names[i] = Marshal.AllocHGlobal(b.Length);
+                    Marshal.Copy(b, 0, names[i], b.Length);
+                }
+                fixed (byte* ep = ev)
+                fixed (IntPtr* np = names)
+                    rc = Native.hlua_fire(h, ep, rf, (byte**)np, names.Length, &cancelled, &failed);
+            }
+            finally { foreach (var p in names) if (p != IntPtr.Zero) Marshal.FreeHGlobal(p); }
+            GC.KeepAlive(fields);
+            RethrowPending();
+            if (rc != 0) throw Error();
+            return new LuaFireResult(cancelled != 0, failed);
         }
 
         /// <summary>Removes a callback registered with Register. Throws LuaException for an unknown name.</summary>
@@ -138,12 +167,45 @@ namespace Hlua
             return _scripts[id] = new LuaScript(this, id, name);
         }
 
+        /// <summary>The loaded script with this name, or null (also while it is still loading). Never calls the Resolver.</summary>
+        public unsafe LuaScript? GetScript(string name)
+        {
+            var h = Check();
+            uint id;
+            fixed (byte* np = Native.Utf8Z(name, nameof(name))) id = Native.hlua_script(h, np);
+            return id == 0 ? null : ScriptFor(id);
+        }
+
         public LuaTable CreateTable()
         {
             var r = Native.hlua_table_new(Check());
             if (r == 0) throw Error();
             return new LuaTable(this, r);
         }
+
+        /// <summary>Caps the host state's memory in bytes (0 = unlimited). Copies into it fail with "not enough memory".</summary>
+        public unsafe void SetHostMemoryLimit(ulong bytes)
+        {
+            var h = Check();
+            var p = new LuaPolicy { Memory = bytes }.ToNative();
+            if (Native.hlua_policy(h, 0, &p) != 0) throw Error();
+        }
+
+        /// <summary>Bytes the host state currently uses.</summary>
+        public unsafe ulong HostMemoryUsed
+        {
+            get
+            {
+                var h = Check();
+                ulong m, s;
+                if (Native.hlua_usage(h, 0, &m, &s) != 0) throw Error();
+                return m;
+            }
+        }
+
+        /// <summary>Host refs (tables, functions) minted in this world and not yet released: a leak counter.
+        /// Refs of finalized wrappers are released, and so stop counting, at the world's next call.</summary>
+        public ulong LiveRefs => Native.hlua_liverefs(Check());
 
         public void Tick() { Native.hlua_world_tick(Check()); RethrowPending(); } // deferred __gc finalizers may call callbacks
 

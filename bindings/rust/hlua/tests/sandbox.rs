@@ -206,9 +206,15 @@ fn run() -> Vec<String> {
         violated.set(true);
         msg + &format!(" [callee {victim} steps, caller {own}]")
     }));
-    attack("esc_coroutine", "cannot pass a thread value", Some(&|s| {
-        let (a, b) = (show(s.call("run", ())), show(s.call("give", ())));
-        if a == b { a } else { violated.set(true); format!("{a} / host: {b}") } // same refusal script->script and script->host
+    attack("esc_coroutine", CALL_LIMIT, Some(&|s| {
+        let a = show(s.call("run", ()));
+        let victim = known.borrow()["loop_victim"].usage().unwrap().steps_this_frame;
+        let own = s.usage().unwrap().steps_this_frame;
+        // the coroutine ran in its owner and the owner paid
+        if victim < 1_000_000 || own >= 10_000 {
+            violated.set(true);
+        }
+        format!("{a} [owner {victim} steps, caller {own}]")
     }));
     // rawset bypasses read-only views, but only in the attacker's own state: the real inventory must stay untouched
     attack("esc_exports_tamper", "refused=assign,setmeta,meta_index,replace own-view-only=rawset,rawreplace", Some(&|s| {

@@ -1,6 +1,6 @@
 //! Table and Function methods, plus Vec/slice/HashMap conversions (tables built on the fly).
-use crate::value::{blank, call_raw, charge, converting, from_raw, to_raw, MAXOUT, NIL};
-use crate::{ffi, Error, Function, FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, Result, Table, Value, World};
+use crate::value::{blank, budgeted, call_raw, converting, from_raw, to_raw, MAXOUT, NIL};
+use crate::{ffi, Coroutine, Error, Function, FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, Result, Table, Value, World};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -29,7 +29,7 @@ impl Table {
         // SAFETY: kr borrows k, which lives past the call; out is valid for writing.
         w.check(w.enter(|| unsafe { ffi::hlua_table_get(w.ptr(), self.0.id, &kr, &mut out) }))?;
         // SAFETY: out was just written by hlua and nothing else called the FFI since.
-        V::from_lua(unsafe { from_raw(w, &out) }, w)
+        budgeted(w, &mut (0, 0, 0), || V::from_lua(unsafe { from_raw(w, &out) }?, w))
     }
 
     pub fn set<K: IntoLua, V: IntoLua>(&self, key: K, value: V) -> Result<()> {
@@ -51,7 +51,7 @@ impl Table {
 
     /// Iterates all pairs. After an Err the iterator ends.
     pub fn pairs<K: FromLua, V: FromLua>(&self) -> impl Iterator<Item = Result<(K, V)>> {
-        Pairs { table: Table(self.0.clone()), prev: Value::Nil, done: false, _kv: std::marker::PhantomData::<(K, V)> }
+        Pairs { table: Table(self.0.clone()), prev: Value::Nil, done: false, budget: (0, 0, 0), _kv: std::marker::PhantomData::<(K, V)> }
     }
 }
 
@@ -59,10 +59,11 @@ struct Pairs<K, V> {
     table: Table,
     prev: Value, // owned copy of the last key; never a pointer received from C
     done: bool,
+    budget: (u32, u64, u64), // one budget for the whole iteration
     _kv: std::marker::PhantomData<(K, V)>,
 }
 
-// A second owner of a key: string bytes are copied, a table/function key shares its ref.
+// A second owner of a key: string bytes are copied, a table/function/coroutine key shares its ref.
 fn dup(v: &Value) -> Value {
     match v {
         Value::Nil => Value::Nil,
@@ -73,6 +74,7 @@ fn dup(v: &Value) -> Value {
         Value::Bytes(b) => Value::Bytes(b.clone()),
         Value::Table(t) => Value::Table(Table(t.0.clone())),
         Value::Function(f) => Value::Function(Function(f.0.clone())),
+        Value::Coroutine(c) => Value::Coroutine(Coroutine(c.0.clone())),
     }
 }
 
@@ -91,10 +93,21 @@ impl<K: FromLua, V: FromLua> Iterator for Pairs<K, V> {
             self.done = true;
             return if rc == 0 { None } else { Some(Err(w.err())) };
         }
-        // SAFETY: both were just written by hlua; copied before any other FFI call. The received key is never passed back.
-        let (k, v) = unsafe { (from_raw(&w, &key), from_raw(&w, &val)) };
-        self.prev = dup(&k); // the old key (and its ref, if any) drops only now
-        Some(K::from_lua(k, &w).and_then(|k| V::from_lua(v, &w).map(|v| (k, v))))
+        let mut budget = self.budget;
+        let item = budgeted(&w, &mut budget, || {
+            // SAFETY: both were just written by hlua; copied before any other FFI call. The received key is never passed back.
+            let (k, v) = match unsafe { (from_raw(&w, &key), from_raw(&w, &val)) } {
+                (Ok(k), Ok(v)) => (k, v),
+                (Err(e), _) | (_, Err(e)) => {
+                    self.done = true; // a refused key can't be the next cursor: Nil would restart the iteration
+                    return Some(Err(e));
+                }
+            };
+            self.prev = dup(&k); // the old key (and its ref, if any) drops only now
+            Some(K::from_lua(k, &w).and_then(|k| V::from_lua(v, &w).map(|v| (k, v))))
+        });
+        self.budget = budget;
+        item
     }
 }
 
@@ -137,7 +150,7 @@ impl<T: FromLua> FromLua for Vec<T> {
             (1..=t.len()? as i64)
                 .map(|i| match t.get::<_, Value>(i)? {
                     Value::Nil => Err(Error::new(format!("hlua: sequence has a hole at index {i}"))),
-                    v => charge(world, &v).and_then(|_| T::from_lua(v, world)),
+                    v => T::from_lua(v, world),
                 })
                 .collect()
         })
@@ -160,8 +173,6 @@ impl<K: FromLua + Eq + Hash, V: FromLua> FromLua for HashMap<K, V> {
             t.pairs::<Value, Value>()
                 .map(|kv| {
                     let (k, v) = kv?;
-                    charge(world, &k)?;
-                    charge(world, &v)?;
                     Ok((K::from_lua(k, world)?, V::from_lua(v, world)?))
                 })
                 .collect()

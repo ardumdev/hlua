@@ -308,6 +308,10 @@ static int os_date (lua_State *L) {
   time_t t = luaL_opt(L, l_checktime, 2, time(NULL));
   const char *se = s + slen;  /* 's' end */
   struct tm tmr, *stm;
+#if defined(_WIN32)
+  /* hlua: the UCRT aborts the process on times outside [0, 3000-12-31]; a day of slack covers local time */
+  luaL_argcheck(L, 0 <= t && t <= 32535215999LL - 86400, 2, "time out-of-bounds");
+#endif
   if (*s == '!') {  /* UTC? */
     stm = l_gmtime(&t, &tmr);
     s++;  /* skip '!' */

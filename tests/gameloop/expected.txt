@@ -1,0 +1,20 @@
+# Final summary every gameloop host must print after frame 900, line for line (SPEC.md "Summary").
+# Lines starting with # are ignored. Derivations of the less obvious numbers are in SPEC.md "Expected values".
+resolver inventory,achievements,shop,dlc_pack,core
+gold 0
+inventory audited=1 bonus=7 gold=0 potion=134 shield=39 sword=11
+shop sold=184 failed_buys=66
+quests kills,done,bought_seen,storms=113,22,184,10
+achievements unlocked,failed_announce,last=7,2,hlua: callback 'announce' was unregistered
+weather version=2 changes,days=35,4
+vault balance=75
+events emitted,delivered,failed,dropped=2,0,0,0 last_error=none
+subscribers killed=0 bought=0 weather=0 day=0 quest_done=0
+looper work=881
+griefer flood=64 then spawn: entity limit reached
+entities spawned=192 alive=0
+saved weather:changes=35,current=storm player:failedBuys=66,frame=900,gold=0
+announced 5
+rejected 14
+logs core=2 player=9 quests=9
+errors player=0 quests=0 weather=0 looper=19 hog=1 bomber=4 griefer=0

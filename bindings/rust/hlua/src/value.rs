@@ -5,12 +5,14 @@ use std::os::raw::c_int;
 use std::rc::Rc;
 
 pub(crate) const NIL: i32 = 0;
+pub(crate) const YIELD: c_int = 2; // HLUA_YIELD
 const BOOLEAN: i32 = 1;
 const INTEGER: i32 = 2;
 const NUMBER: i32 = 3;
 const STRING: i32 = 4;
 const TABLE: i32 = 5;
 const FUNCTION: i32 = 6;
+const THREAD: i32 = 7;
 /// Most results hlua returns from one call (HLUA_MAXOUT); more are dropped by hlua.
 pub(crate) const MAXOUT: usize = 16;
 
@@ -29,6 +31,13 @@ impl Drop for Ref {
 // Rc so &Table/&Function can become a Value without a ref-dup in the C ABI; the types are still not Clone.
 pub struct Table(pub(crate) Rc<Ref>);
 pub struct Function(pub(crate) Rc<Ref>);
+/// A script coroutine (Lua thread): `resume` it and read its `status`.
+pub struct Coroutine(pub(crate) Rc<Ref>);
+impl fmt::Debug for Coroutine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Coroutine({})", self.0.id)
+    }
+}
 impl fmt::Debug for Table {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Table({})", self.0.id)
@@ -51,6 +60,7 @@ pub enum Value {
     Bytes(Vec<u8>),
     Table(Table),
     Function(Function),
+    Coroutine(Coroutine),
 }
 
 impl Value {
@@ -62,6 +72,7 @@ impl Value {
             Value::String(_) | Value::Bytes(_) => "string",
             Value::Table(_) => "table",
             Value::Function(_) => "function",
+            Value::Coroutine(_) => "thread",
         }
     }
 }
@@ -87,14 +98,14 @@ fn expected(what: &str, v: &Value) -> Error {
     Error::new(format!("hlua: expected {what}, got {}", v.type_name()))
 }
 
-fn same_world(r: &Ref, world: &World) -> Result<()> {
+pub(crate) fn same_world(r: &Ref, world: &World) -> Result<()> {
     if Rc::ptr_eq(&r.world.0, &world.0) { Ok(()) } else { Err(Error::new("hlua: value belongs to another world")) }
 }
 
 impl IntoLua for Value {
     fn into_lua(self, world: &World) -> Result<Value> {
         match &self {
-            Value::Table(Table(r)) | Value::Function(Function(r)) => same_world(r, world)?,
+            Value::Table(Table(r)) | Value::Function(Function(r)) | Value::Coroutine(Coroutine(r)) => same_world(r, world)?,
             _ => {}
         }
         Ok(self)
@@ -250,6 +261,24 @@ impl FromLua for Function {
         }
     }
 }
+impl IntoLua for Coroutine {
+    fn into_lua(self, world: &World) -> Result<Value> {
+        Value::Coroutine(self).into_lua(world)
+    }
+}
+impl IntoLua for &Coroutine {
+    fn into_lua(self, world: &World) -> Result<Value> {
+        Value::Coroutine(Coroutine(self.0.clone())).into_lua(world)
+    }
+}
+impl FromLua for Coroutine {
+    fn from_lua(v: Value, _: &World) -> Result<Coroutine> {
+        match v {
+            Value::Coroutine(c) => Ok(c),
+            v => Err(expected("thread", &v)),
+        }
+    }
+}
 
 // \`()\` is only the empty multi (no IntoLua/FromLua for it), so it doesn't clash with the tuple impls.
 impl<T: IntoLua> IntoLuaMulti for T {
@@ -298,17 +327,21 @@ pub(crate) fn to_raw(v: &Value) -> ffi::hlua_Value {
         Value::Bytes(b) => ffi::hlua_Value { str: b.as_ptr().cast(), len: b.len(), ..blank(STRING) },
         Value::Table(Table(r)) => ffi::hlua_Value { ref_: r.id, ..blank(TABLE) },
         Value::Function(Function(r)) => ffi::hlua_Value { ref_: r.id, ..blank(FUNCTION) },
+        Value::Coroutine(Coroutine(r)) => ffi::hlua_Value { ref_: r.id, ..blank(THREAD) },
     }
 }
 
-/// Owned copy of a received value: string bytes are copied, a TABLE/FUNCTION ref is taken over.
+/// Owned copy of a received value: string bytes are copied, a TABLE/FUNCTION/THREAD ref is taken over.
+/// An unknown type is refused.
 /// SAFETY: \`r\` was just written by hlua for \`world\` and no other FFI call happened since.
-pub(crate) unsafe fn from_raw(world: &World, r: &ffi::hlua_Value) -> Value {
-    match r.type_ {
+pub(crate) unsafe fn from_raw(world: &World, r: &ffi::hlua_Value) -> Result<Value> {
+    let v = match r.type_ {
+        NIL => Value::Nil,
         BOOLEAN => Value::Boolean(r.boolean != 0),
         INTEGER => Value::Integer(r.integer),
         NUMBER => Value::Number(r.number),
         STRING => {
+            charge(world, r.len as u64)?; // before the copy: an aliased string must not be duplicated past the cap
             let b = if r.len == 0 { Vec::new() } else { std::slice::from_raw_parts(r.str.cast::<u8>(), r.len).to_vec() };
             match String::from_utf8(b) {
                 Ok(s) => Value::String(s),
@@ -317,8 +350,13 @@ pub(crate) unsafe fn from_raw(world: &World, r: &ffi::hlua_Value) -> Value {
         }
         TABLE => Value::Table(Table(Rc::new(Ref { world: world.clone(), id: r.ref_ }))),
         FUNCTION => Value::Function(Function(Rc::new(Ref { world: world.clone(), id: r.ref_ }))),
-        _ => Value::Nil,
+        THREAD => Value::Coroutine(Coroutine(Rc::new(Ref { world: world.clone(), id: r.ref_ }))),
+        t => return Err(Error::new(format!("hlua: unsupported value type {t}"))),
+    };
+    if r.type_ != STRING {
+        charge(world, 0)?; // on Err `v` drops here, releasing its ref
     }
+    Ok(v)
 }
 
 /// Runs one hlua_call/hlua_callref-shaped FFI call with \`args\` and returns its results as owned values.
@@ -336,7 +374,9 @@ pub(crate) fn call_raw(
     }
     // Copy every result before anything else touches the FFI (borrowed strings die on the next call).
     // SAFETY: hlua wrote nout (<= MAXOUT) results for this world just now.
-    Ok(out[..(nout.clamp(0, MAXOUT as i32) as usize)].iter().map(|r| unsafe { from_raw(world, r) }).collect())
+    // Convert all before failing, so every result's ref gets an owner (or is released).
+    let vals: Vec<Result<Value>> = out[..(nout.clamp(0, MAXOUT as i32) as usize)].iter().map(|r| unsafe { from_raw(world, r) }).collect();
+    vals.into_iter().collect()
 }
 
 // Caps all table conversions of one outermost host entry (and every callback it triggers): a script can alias
@@ -360,15 +400,22 @@ pub(crate) fn converting<T>(world: &World, f: impl FnOnce() -> Result<T>) -> Res
     f()
 }
 
-/// Counts one received element (and its string bytes) against the current conversion's budget.
-pub(crate) fn charge(world: &World, v: &Value) -> Result<()> {
+/// Runs `f` against its own budget `own`, unless already inside a table conversion (then the shared one counts).
+pub(crate) fn budgeted<T>(world: &World, own: &mut (u32, u64, u64), f: impl FnOnce() -> T) -> T {
+    let c = &world.0.conv;
+    if c.get().0 > 0 {
+        return f();
+    }
+    let saved = c.replace(*own);
+    let r = f();
+    *own = c.replace(saved);
+    r
+}
+
+/// Counts one received element (and its string bytes) against the current budget.
+fn charge(world: &World, bytes: u64) -> Result<()> {
     let c = &world.0.conv;
     let (d, e, b) = c.get();
-    let bytes = match v {
-        Value::String(s) => s.len(),
-        Value::Bytes(x) => x.len(),
-        _ => 0,
-    } as u64;
     let (e, b) = (e + 1, b + bytes);
     c.set((d, e, b));
     if e > MAX_ELEMS || b > MAX_BYTES { Err(Error::new("hlua: value too large to convert")) } else { Ok(()) }
